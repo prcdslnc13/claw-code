@@ -324,12 +324,65 @@ fn summarize_block(block: &ContentBlock) -> String {
             output,
             is_error,
             ..
-        } => format!(
-            "tool_result {tool_name}: {}{output}",
-            if *is_error { "error " } else { "" }
-        ),
+        } => {
+            let bash = if tool_name == "bash" {
+                summarize_bash_output(output)
+            } else {
+                None
+            };
+            format!(
+                "tool_result {tool_name}: {}{}",
+                if *is_error { "error " } else { "" },
+                bash.as_deref().unwrap_or(output)
+            )
+        }
     };
     truncate_summary(&raw, 160)
+}
+
+/// The readable part of a bash tool result (`BashCommandOutput` JSON) for
+/// a 160-char compaction stub: exit status first, then stdout, then
+/// stderr, line breaks folded to ` / `. `None` when `output` is not that
+/// JSON, so the caller falls back to the raw text.
+///
+/// Why: when stdout is empty or short, the first 160 chars of the raw
+/// JSON are mostly keys (`{"stdout":"","stderr":"",…`), and the summary
+/// loses whether the command failed and why. Status leads because it is
+/// short and is what later turns need most; stdout and stderr fill what
+/// is left. Old pretty-printed results parse too.
+fn summarize_bash_output(output: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+    let fold = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let stdout = fold(field("stdout")?);
+    let stderr = fold(field("stderr").unwrap_or(""));
+    let mut parts = Vec::new();
+    if let Some(status) = field("returnCodeInterpretation") {
+        parts.push(format!("[{status}]"));
+    }
+    if value
+        .get("interrupted")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        parts.push("[interrupted]".to_string());
+    }
+    if !stdout.is_empty() {
+        parts.push(stdout);
+    }
+    if !stderr.is_empty() {
+        parts.push(format!("stderr: {stderr}"));
+    }
+    if parts.is_empty() {
+        parts.push("(no output)".to_string());
+    }
+    Some(parts.join(" "))
 }
 
 fn collect_recent_role_summaries(
@@ -737,6 +790,42 @@ mod tests {
         });
         assert!(summary.ends_with('…'));
         assert!(summary.chars().count() <= 161);
+    }
+
+    fn bash_stub(output: &str) -> String {
+        super::summarize_block(&ContentBlock::ToolResult {
+            tool_use_id: "t".into(),
+            tool_name: "bash".into(),
+            output: output.into(),
+            is_error: false,
+        })
+    }
+
+    #[test]
+    fn bash_stub_shows_status_and_output_not_json_keys() {
+        assert_eq!(
+            bash_stub(
+                r#"{"stdout":"","stderr":"","interrupted":false,"noOutputExpected":true,"sandbox":"HOME=./.sandbox-home TMPDIR=./.sandbox-tmp"}"#
+            ),
+            "tool_result bash: (no output)"
+        );
+        assert_eq!(
+            bash_stub(
+                r#"{"stdout":"","stderr":"oops: not found\n","interrupted":false,"returnCodeInterpretation":"exit_code:7"}"#
+            ),
+            "tool_result bash: [exit_code:7] stderr: oops: not found"
+        );
+        assert_eq!(
+            bash_stub(r#"{"stdout":"a\nb\n","stderr":"","interrupted":false}"#),
+            "tool_result bash: a / b"
+        );
+        // Results stored before the compact format are pretty JSON.
+        assert_eq!(
+            bash_stub("{\n  \"stdout\": \"hi\\n\",\n  \"stderr\": \"\",\n  \"rawOutputPath\": null,\n  \"interrupted\": false\n}"),
+            "tool_result bash: hi"
+        );
+        // Not bash JSON (a capped or error string): raw text, as before.
+        assert_eq!(bash_stub("not json"), "tool_result bash: not json");
     }
 
     #[test]
