@@ -33,7 +33,12 @@ pub struct CompactionResult {
 /// Roughly estimates the token footprint of the current session transcript.
 #[must_use]
 pub fn estimate_session_tokens(session: &Session) -> usize {
-    session.messages.iter().map(estimate_message_tokens).sum()
+    estimate_messages_tokens(&session.messages)
+}
+
+/// Same estimate as [`estimate_session_tokens`], for a slice of messages.
+pub(crate) fn estimate_messages_tokens(messages: &[ConversationMessage]) -> usize {
+    messages.iter().map(estimate_message_tokens).sum()
 }
 
 /// Returns `true` when the session exceeds the configured compaction budget.
@@ -192,6 +197,13 @@ fn compacted_summary_prefix_len(session: &Session) -> usize {
     )
 }
 
+/// Most recent removed messages listed in a summary's timeline.
+const MAX_TIMELINE_ENTRIES: usize = 20;
+/// Highlight lines a re-compaction carries forward from the previous summary.
+const MAX_CARRIED_HIGHLIGHT_LINES: usize = 40;
+/// Characters of a tool result kept in its timeline entry (head and tail).
+const TOOL_RESULT_SUMMARY_CHARS: usize = 400;
+
 fn summarize_messages(messages: &[ConversationMessage]) -> String {
     let user_messages = messages
         .iter()
@@ -260,7 +272,16 @@ fn summarize_messages(messages: &[ConversationMessage]) -> String {
     }
 
     lines.push("- Key timeline:".to_string());
-    for message in messages {
+    // Why: one line per removed message made the summary as long as the
+    // compaction was large (hundreds of lines after a long tool loop). The
+    // newest entries carry the state the model resumes from; older ones
+    // are counted, not listed. Bounded with merge_compact_summaries; see
+    // `repeated_compaction_keeps_the_summary_bounded`.
+    let skipped = messages.len().saturating_sub(MAX_TIMELINE_ENTRIES);
+    if skipped > 0 {
+        lines.push(format!("  - ({skipped} earlier messages not listed)"));
+    }
+    for message in &messages[skipped..] {
         let role = match message.role {
             MessageRole::System => "system",
             MessageRole::User => "user",
@@ -284,7 +305,17 @@ fn merge_compact_summaries(existing_summary: Option<&str>, new_summary: &str) ->
         return new_summary.to_string();
     };
 
-    let previous_highlights = extract_summary_highlights(existing_summary);
+    let mut previous_highlights = extract_summary_highlights(existing_summary);
+    // Why: every compaction carries all earlier highlights forward and adds
+    // its own, so without a cap the summary grows with each compaction for
+    // the life of the session and eventually fills the window it exists to
+    // save. Keep the newest lines. Tested by
+    // `repeated_compaction_keeps_the_summary_bounded`.
+    if previous_highlights.len() > MAX_CARRIED_HIGHLIGHT_LINES {
+        let dropped = previous_highlights.len() - MAX_CARRIED_HIGHLIGHT_LINES;
+        previous_highlights.drain(..dropped);
+        previous_highlights.insert(0, format!("- ({dropped} older summary lines dropped)"));
+    }
     let new_formatted_summary = format_compact_summary(new_summary);
     let new_highlights = extract_summary_highlights(&new_formatted_summary);
     let new_timeline = extract_summary_timeline(&new_formatted_summary);
@@ -324,12 +355,31 @@ fn summarize_block(block: &ContentBlock) -> String {
             output,
             is_error,
             ..
-        } => format!(
-            "tool_result {tool_name}: {}{output}",
-            if *is_error { "error " } else { "" }
-        ),
+        } => {
+            // Why: a tool result's finding is often at its end (a test
+            // summary, an exit status, the last log line), which a 160-char
+            // head cut off. Keep a longer head and the tail.
+            return format!(
+                "tool_result {tool_name}: {}{}",
+                if *is_error { "error " } else { "" },
+                head_and_tail(output, TOOL_RESULT_SUMMARY_CHARS)
+            );
+        }
     };
     truncate_summary(&raw, 160)
+}
+
+/// The first and last `max_chars / 2` characters of `content`, joined by an
+/// ellipsis; `content` itself when it fits.
+fn head_and_tail(content: &str, max_chars: usize) -> String {
+    let total = content.chars().count();
+    if total <= max_chars {
+        return content.to_string();
+    }
+    let half = max_chars / 2;
+    let head = content.chars().take(half).collect::<String>();
+    let tail = content.chars().skip(total - half).collect::<String>();
+    format!("{head} … {tail}")
 }
 
 fn collect_recent_role_summaries(
@@ -737,6 +787,59 @@ mod tests {
         });
         assert!(summary.ends_with('…'));
         assert!(summary.chars().count() <= 161);
+    }
+
+    /// F42-118: thirty compactions of a long tool loop must not grow the
+    /// summary without limit (carried highlights and the timeline are both
+    /// capped), and it must stop growing once the caps are reached.
+    #[test]
+    fn repeated_compaction_keeps_the_summary_bounded() {
+        let config = CompactionConfig {
+            preserve_recent_messages: 4,
+            max_estimated_tokens: 0,
+        };
+        let mut session = Session::new();
+        let mut lengths = Vec::new();
+        for round in 0..30 {
+            for step in 0..40 {
+                session
+                    .messages
+                    .push(ConversationMessage::user_text(format!(
+                        "round {round} step {step}: next look at src/file{step}.rs {}",
+                        "detail ".repeat(40)
+                    )));
+                session.messages.push(ConversationMessage::tool_result(
+                    format!("t{round}-{step}"),
+                    "bash",
+                    "output ".repeat(300),
+                    false,
+                ));
+            }
+            let result = compact_session(&session, config);
+            assert!(result.removed_message_count > 0);
+            lengths.push(result.summary.len());
+            session = result.compacted_session;
+        }
+        let max = *lengths.iter().max().expect("30 rounds");
+        assert!(max < 24_000, "summary reached {max} chars: {lengths:?}");
+        assert!(
+            lengths[29] <= lengths[9] + 2_000,
+            "summary still growing after the caps engaged: {lengths:?}"
+        );
+    }
+
+    #[test]
+    fn tool_result_summary_keeps_the_tail_of_long_output() {
+        let block = ContentBlock::ToolResult {
+            tool_use_id: "t1".to_string(),
+            tool_name: "bash".to_string(),
+            output: format!("{}\ntest result: ok. 42 passed", "compiling ".repeat(200)),
+            is_error: false,
+        };
+        let summary = super::summarize_block(&block);
+        assert!(summary.ends_with("test result: ok. 42 passed"), "{summary}");
+        assert!(summary.starts_with("tool_result bash: compiling"));
+        assert!(summary.chars().count() < 450);
     }
 
     #[test]
