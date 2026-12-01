@@ -3,7 +3,14 @@ use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 const COMPACT_CONTINUATION_PREAMBLE: &str =
     "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n";
 const COMPACT_RECENT_MESSAGES_NOTE: &str = "Recent messages are preserved verbatim.";
-const COMPACT_DIRECT_RESUME_INSTRUCTION: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, and do not preface with continuation text.";
+// Why: no "do not recap" clause. It also stopped models from summarising
+// their findings in the next answer, and the user never sees this summary,
+// so the answer must carry them. `COMPACT_DIRECT_RESUME_INSTRUCTION_V1` is
+// the earlier wording, kept so summaries written with it still parse
+// (`extract_existing_compacted_summary`). The preamble must not change:
+// cherryd matches it by prefix (cherryd `model.rs`, `COMPACTION_PREAMBLE`).
+const COMPACT_DIRECT_RESUME_INSTRUCTION: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary or preface with continuation text. The user cannot see this summary, so state your findings in full when you report.";
+const COMPACT_DIRECT_RESUME_INSTRUCTION_V1: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, and do not preface with continuation text.";
 
 /// Thresholds controlling when and how a session is compacted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -613,9 +620,13 @@ fn extract_existing_compacted_summary(message: &ConversationMessage) -> Option<S
     let summary = summary
         .split_once(&format!("\n\n{COMPACT_RECENT_MESSAGES_NOTE}"))
         .map_or(summary, |(value, _)| value);
-    let summary = summary
-        .split_once(&format!("\n{COMPACT_DIRECT_RESUME_INSTRUCTION}"))
-        .map_or(summary, |(value, _)| value);
+    let summary = [
+        COMPACT_DIRECT_RESUME_INSTRUCTION,
+        COMPACT_DIRECT_RESUME_INSTRUCTION_V1,
+    ]
+    .iter()
+    .find_map(|instruction| summary.split_once(&format!("\n{instruction}")))
+    .map_or(summary, |(value, _)| value);
     Some(summary.trim().to_string())
 }
 
@@ -666,8 +677,10 @@ fn extract_summary_timeline(summary: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_key_files, compact_session, format_compact_summary,
-        get_compact_continuation_message, infer_pending_work, should_compact, CompactionConfig,
+        collect_key_files, compact_session, extract_existing_compacted_summary,
+        format_compact_summary, get_compact_continuation_message, infer_pending_work,
+        should_compact, CompactionConfig, COMPACT_CONTINUATION_PREAMBLE,
+        COMPACT_DIRECT_RESUME_INSTRUCTION, COMPACT_DIRECT_RESUME_INSTRUCTION_V1,
     };
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 
@@ -806,6 +819,31 @@ mod tests {
             &second.compacted_session.messages[1].blocks[0],
             ContentBlock::Text { text } if text.contains("Please add regression tests for compaction.")
         ));
+    }
+
+    #[test]
+    fn parses_summaries_written_with_either_resume_instruction() {
+        // A summary with no preserved tail ends on the instruction itself;
+        // one written before the wording changed must still parse clean.
+        for instruction in [
+            COMPACT_DIRECT_RESUME_INSTRUCTION,
+            COMPACT_DIRECT_RESUME_INSTRUCTION_V1,
+        ] {
+            let text = format!(
+                "{COMPACT_CONTINUATION_PREAMBLE}Summary:\n- Scope: 3 earlier messages compacted.\n{instruction}"
+            );
+            let message = ConversationMessage {
+                role: MessageRole::System,
+                blocks: vec![ContentBlock::Text { text }],
+                usage: None,
+            };
+            assert_eq!(
+                extract_existing_compacted_summary(&message).as_deref(),
+                Some("Summary:\n- Scope: 3 earlier messages compacted.")
+            );
+        }
+        let fresh = get_compact_continuation_message("<summary>x</summary>", true, false);
+        assert!(!fresh.contains("do not recap"));
     }
 
     #[test]
