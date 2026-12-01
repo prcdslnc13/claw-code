@@ -82,6 +82,41 @@ pub struct LinuxSandboxCommand {
     pub env: Vec<(String, String)>,
 }
 
+impl SandboxStatus {
+    /// One line saying how the sandbox changed a command's environment,
+    /// for the bash tool result (`BashCommandOutput`'s `sandbox` key);
+    /// `None` when it changed nothing.
+    ///
+    /// Why: it lists only effects a command can observe. `HOME`/`TMPDIR`
+    /// point into the working directory whenever the sandbox is on
+    /// (`prepare_command` in `bash.rs`, and the `unshare` launcher below);
+    /// on Linux the launcher also runs the command as root in a user
+    /// namespace, and `--net` cuts the network. Fallback reasons (macOS
+    /// has no namespaces, so one is set on every call there) are left out:
+    /// a sandbox that is weaker than requested does not change what the
+    /// command sees. "Workspace-only" is not claimed either: outside the
+    /// namespace it is only the env remap, not a filesystem restriction.
+    /// When this changes, keep it to one short line; it is sent on every
+    /// bash call (`bash_output_json_is_compact` in `bash.rs`).
+    #[must_use]
+    pub fn summary_line(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.filesystem_active || self.namespace_active || self.network_active {
+            parts.push("HOME=./.sandbox-home TMPDIR=./.sandbox-tmp");
+        }
+        if self.namespace_active {
+            parts.push("root in a user namespace");
+        }
+        if self.network_active {
+            parts.push("no network");
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
 impl SandboxConfig {
     #[must_use]
     pub fn resolve_request(
@@ -306,7 +341,7 @@ fn unshare_user_namespace_works() -> bool {
 mod tests {
     use super::{
         build_linux_sandbox_command, detect_container_environment_from, FilesystemIsolationMode,
-        SandboxConfig, SandboxDetectionInputs,
+        SandboxConfig, SandboxDetectionInputs, SandboxStatus,
     };
     use std::path::Path;
 
@@ -383,5 +418,44 @@ mod tests {
                 status.network_active
             );
         }
+    }
+
+    #[test]
+    fn summary_line_names_only_observable_effects() {
+        let off = SandboxStatus::default();
+        assert_eq!(off.summary_line(), None);
+
+        // macOS default: env remap only; the fallback reason is noise.
+        let remap_only = SandboxStatus {
+            enabled: true,
+            filesystem_active: true,
+            fallback_reason: Some("namespace isolation unavailable".into()),
+            ..SandboxStatus::default()
+        };
+        assert_eq!(
+            remap_only.summary_line().as_deref(),
+            Some("HOME=./.sandbox-home TMPDIR=./.sandbox-tmp")
+        );
+
+        // Linux `unshare` launcher: remaps env even with filesystem off.
+        let linux = SandboxStatus {
+            enabled: true,
+            namespace_active: true,
+            network_active: true,
+            ..SandboxStatus::default()
+        };
+        assert_eq!(
+            linux.summary_line().as_deref(),
+            Some(
+                "HOME=./.sandbox-home TMPDIR=./.sandbox-tmp; root in a user namespace; no network"
+            )
+        );
+
+        let enabled_but_inert = SandboxStatus {
+            enabled: true,
+            filesystem_mode: FilesystemIsolationMode::Off,
+            ..SandboxStatus::default()
+        };
+        assert_eq!(enabled_but_inert.summary_line(), None);
     }
 }

@@ -6,7 +6,8 @@ use serde_json::{Map, Value};
 use telemetry::SessionTracer;
 
 use crate::compact::{
-    compact_session, estimate_session_tokens, CompactionConfig, CompactionResult,
+    compact_session, estimate_messages_tokens, estimate_session_tokens, CompactionConfig,
+    CompactionResult,
 };
 use crate::config::RuntimeFeatureConfig;
 use crate::hooks::{HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner};
@@ -150,6 +151,27 @@ pub struct ConversationRuntime<C, T> {
     /// the process cwd, which for a daemon embedder is whatever it was
     /// launched with — see `with_health_probe_root`.
     health_probe_root: Option<PathBuf>,
+    /// Whether the post-compaction canary runs at all. An embedder that
+    /// owns its own tool executor can turn it off: the probe is a real tool
+    /// call, so it reaches whatever that executor does around each call.
+    health_probe_enabled: bool,
+    /// What the most recent model call reported as its prompt size, and the
+    /// session shape it was measured against. `None` until a call reports
+    /// usage, and after anything rewrites the history (compaction).
+    context_baseline: Option<ContextBaseline>,
+}
+
+/// The prompt size the provider reported for one request, keyed to the
+/// session it was measured on, so the auto-compaction trigger can add an
+/// estimate of only what has been appended since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContextBaseline {
+    prompt_tokens: u64,
+    /// `session.messages.len()` when the request was built.
+    message_count: usize,
+    /// `session.compaction.count` at the same moment; a differing count
+    /// means the history was rewritten under this baseline.
+    compaction_count: u32,
 }
 
 impl<C, T> ConversationRuntime<C, T>
@@ -204,7 +226,20 @@ where
             session_tracer: None,
             health_probe_pending,
             health_probe_root: None,
+            health_probe_enabled: true,
+            context_baseline: None,
         }
+    }
+
+    /// Turn the post-compaction health canary on or off (on by default).
+    /// The canary checks that the tool executor still answers by running a
+    /// real `glob_search` through it, so an embedder whose executor
+    /// persists, broadcasts or locks around every call sees a phantom tool
+    /// call. Such an embedder checks its own health and turns this off.
+    #[must_use]
+    pub fn with_session_health_probe(mut self, enabled: bool) -> Self {
+        self.health_probe_enabled = enabled;
+        self
     }
 
     /// Bound the post-compaction health canary to a specific directory.
@@ -365,8 +400,9 @@ where
         // ROADMAP #38: Session-health canary - probe once per compaction.
         // Gating on `session.compaction.is_some()` fired on every turn for
         // the rest of the session's life, because that field is never
-        // cleared once set.
-        if std::mem::take(&mut self.health_probe_pending) {
+        // cleared once set. Consumed even when the probe is disabled, so
+        // turning it back on does not fire for a compaction long past.
+        if std::mem::take(&mut self.health_probe_pending) && self.health_probe_enabled {
             if let Err(error) = self.run_session_health_probe() {
                 return Err(RuntimeError::new(format!(
                     "Session health probe failed after compaction: {error}. \
@@ -397,10 +433,22 @@ where
                 return Err(error);
             }
 
+            // Why: compact before the call that would overflow, not after
+            // the reply. Everything appended since the last call (that
+            // reply, up to 64 KB of tool output per call, the new user
+            // message) is only in the history now, so a check placed after
+            // the reply let the next prompt reach the server over the
+            // window. `maybe_auto_compact` projects the size from the last
+            // reported prompt plus an estimate of what was appended since.
+            if let Some(compaction) = self.maybe_auto_compact() {
+                auto_compaction = Some(compaction);
+            }
+
             let request = ApiRequest {
                 system_prompt: self.system_prompt.clone(),
                 messages: self.session.messages.clone(),
             };
+            let baseline_message_count = request.messages.len();
             let events = match self.api_client.stream(request) {
                 Ok(events) => events,
                 Err(error) => {
@@ -419,6 +467,18 @@ where
             if let Some(usage) = usage {
                 self.usage_tracker.record(usage);
             }
+            self.context_baseline = usage
+                .map(|usage| {
+                    u64::from(usage.input_tokens)
+                        + u64::from(usage.cache_creation_input_tokens)
+                        + u64::from(usage.cache_read_input_tokens)
+                })
+                .filter(|prompt_tokens| *prompt_tokens > 0)
+                .map(|prompt_tokens| ContextBaseline {
+                    prompt_tokens,
+                    message_count: baseline_message_count,
+                    compaction_count: compaction_count(&self.session),
+                });
             prompt_cache_events.extend(turn_prompt_cache_events);
             let pending_tool_uses = assistant_message
                 .blocks
@@ -441,13 +501,15 @@ where
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
             assistant_messages.push(assistant_message);
 
-            // Run auto-compaction check before next API call, including on the terminal
-            // (no-tool) iteration, to prevent unbounded session growth (#3106).
-            if let Some(compaction) = self.maybe_auto_compact() {
-                auto_compaction = Some(compaction);
-            }
-
             if pending_tool_uses.is_empty() {
+                // Why: the terminal (no-tool) iteration checks too, so a turn
+                // does not end with the history over the threshold (#3106).
+                // The top-of-loop check would catch it on the next turn's
+                // first call, but an embedder that persists or reports the
+                // session between turns would see it oversized.
+                if let Some(compaction) = self.maybe_auto_compact() {
+                    auto_compaction = Some(compaction);
+                }
                 break;
             }
 
@@ -605,22 +667,7 @@ where
     }
 
     fn maybe_auto_compact(&mut self) -> Option<AutoCompactionEvent> {
-        // Trigger on the *current* context size, not the cumulative input
-        // counter: cumulative only ever grows, so once crossed it would
-        // compact after every subsequent turn no matter how small the live
-        // context had become. The prompt side of the most recent model call
-        // (input + cache creation + cache read, covering cached and uncached
-        // providers alike) is the actual context size; when the provider
-        // reported no usage at all, fall back to the local estimate.
-        let latest = self.usage_tracker.current_turn_usage();
-        let prompt_tokens = u64::from(latest.input_tokens)
-            + u64::from(latest.cache_creation_input_tokens)
-            + u64::from(latest.cache_read_input_tokens);
-        let current_context_tokens = if prompt_tokens > 0 {
-            prompt_tokens
-        } else {
-            estimate_session_tokens(&self.session) as u64
-        };
+        let current_context_tokens = projected_context_tokens(self.context_baseline, &self.session);
         if current_context_tokens < u64::from(self.auto_compaction_input_tokens_threshold) {
             return None;
         }
@@ -638,6 +685,8 @@ where
         }
 
         self.session = result.compacted_session;
+        // The reported prompt measured the history just replaced.
+        self.context_baseline = None;
         self.health_probe_pending = true;
         Some(AutoCompactionEvent {
             removed_message_count: result.removed_message_count,
@@ -770,6 +819,36 @@ fn parse_auto_compaction_threshold(value: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD)
 }
 
+fn compaction_count(session: &Session) -> u32 {
+    session.compaction.as_ref().map_or(0, |c| c.count)
+}
+
+/// The size the next request will have, for the auto-compaction trigger.
+///
+/// Why: the trigger keys on the *current* context size, never the
+/// cumulative input counter, which only grows and so compacted after every
+/// turn once crossed. The provider's last reported prompt (input + cache
+/// creation + cache read, so cached and uncached providers agree) is exact
+/// for the history it was measured on; the messages appended since (the
+/// reply, tool output, a new user message) are not in it, so they are added
+/// as a local estimate. When no call has reported usage, or the history was
+/// rewritten since (compaction, an embedder's `/clear` or `/compact`
+/// through `session_mut`), the whole session is estimated instead. The
+/// estimate excludes the system prompt and tool schemas; overflow recovery
+/// in the embedder stays the backstop for that error.
+fn projected_context_tokens(baseline: Option<ContextBaseline>, session: &Session) -> u64 {
+    match baseline {
+        Some(base)
+            if base.message_count <= session.messages.len()
+                && base.compaction_count == compaction_count(session) =>
+        {
+            base.prompt_tokens
+                + estimate_messages_tokens(&session.messages[base.message_count..]) as u64
+        }
+        _ => estimate_session_tokens(session) as u64,
+    }
+}
+
 fn build_assistant_message(
     events: Vec<AssistantEvent>,
 ) -> Result<
@@ -899,11 +978,12 @@ impl ToolExecutor for StaticToolExecutor {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_assistant_message, parse_auto_compaction_threshold, ApiClient, ApiRequest,
-        AssistantEvent, AutoCompactionEvent, ConversationRuntime, PromptCacheEvent, RuntimeError,
-        StaticToolExecutor, ToolExecutor, DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
+        build_assistant_message, parse_auto_compaction_threshold, projected_context_tokens,
+        ApiClient, ApiRequest, AssistantEvent, AutoCompactionEvent, ContextBaseline,
+        ConversationRuntime, PromptCacheEvent, RuntimeError, StaticToolExecutor, ToolExecutor,
+        DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
     };
-    use crate::compact::CompactionConfig;
+    use crate::compact::{estimate_messages_tokens, estimate_session_tokens, CompactionConfig};
     use crate::config::{RuntimeFeatureConfig, RuntimeHookConfig};
     use crate::permissions::{
         PermissionMode, PermissionPolicy, PermissionPromptDecision, PermissionPrompter,
@@ -1695,6 +1775,112 @@ mod tests {
         assert_ne!(runtime.session().messages[0].role, MessageRole::System);
     }
 
+    /// Regression (F42-118): the trigger ran after each reply, before the
+    /// tool output it asked for was appended, and read the prompt size the
+    /// *previous* call reported. A 50k prompt plus a ~60k tool result went
+    /// to the server as one 110k request under a 100k threshold. The check
+    /// now runs before every call on the projected size.
+    #[test]
+    fn compacts_before_the_call_that_tool_output_would_overflow() {
+        struct ToolThenTextApi {
+            calls: usize,
+            second_request_opened_with: Option<MessageRole>,
+        }
+        impl ApiClient for ToolThenTextApi {
+            fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                let usage = AssistantEvent::Usage(TokenUsage {
+                    input_tokens: 50_000,
+                    output_tokens: 4,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                });
+                if self.calls == 1 {
+                    return Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "big".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        usage,
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                self.second_request_opened_with = request.messages.first().map(|m| m.role);
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    usage,
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let mut session = Session::new();
+        for text in ["one", "two", "three", "four"] {
+            session.push_user_text(text).expect("seed message");
+        }
+        // ~60k estimated tokens at 4 bytes per token.
+        let executor = StaticToolExecutor::new().register("big", |_input| Ok("x".repeat(240_000)));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            ToolThenTextApi {
+                calls: 0,
+                second_request_opened_with: None,
+            },
+            executor,
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(100_000);
+
+        let summary = runtime.run_turn("go", None).expect("turn should succeed");
+
+        assert!(summary.auto_compaction.is_some(), "expected a compaction");
+        assert_eq!(
+            runtime.api_client_mut().second_request_opened_with,
+            Some(MessageRole::System),
+            "the request after the tool output must already be compacted"
+        );
+    }
+
+    #[test]
+    fn projected_context_adds_only_what_was_appended_since_the_reported_call() {
+        let mut session = Session::new();
+        session.push_user_text("a".repeat(400)).expect("seed");
+        session.push_user_text("b".repeat(4_000)).expect("seed");
+        let baseline = ContextBaseline {
+            prompt_tokens: 10_000,
+            message_count: 1,
+            compaction_count: 0,
+        };
+
+        // The reported prompt covers message 0; message 1 (~1k) is new.
+        assert_eq!(
+            projected_context_tokens(Some(baseline), &session),
+            10_000 + estimate_messages_tokens(&session.messages[1..]) as u64
+        );
+        // No call has reported yet: estimate everything.
+        assert_eq!(
+            projected_context_tokens(None, &session),
+            estimate_session_tokens(&session) as u64
+        );
+        // The history was rewritten under the baseline (fewer messages, or a
+        // compaction recorded since): the reported number no longer applies.
+        let shrunk = ContextBaseline {
+            message_count: 5,
+            ..baseline
+        };
+        assert_eq!(
+            projected_context_tokens(Some(shrunk), &session),
+            estimate_session_tokens(&session) as u64
+        );
+        session.record_compaction("summary", 1);
+        assert_eq!(
+            projected_context_tokens(Some(baseline), &session),
+            estimate_session_tokens(&session) as u64
+        );
+    }
+
     #[test]
     fn skips_auto_compaction_below_threshold() {
         struct SimpleApi;
@@ -2057,6 +2243,45 @@ mod tests {
             1,
             "probe should be consumed by the first turn after compaction"
         );
+    }
+
+    /// An embedder that turns the canary off never sees its tool call, even
+    /// on the first turn after a compaction (F42-120).
+    #[test]
+    fn disabled_health_probe_never_reaches_the_tool_executor() {
+        struct QuietApi;
+
+        impl ApiClient for QuietApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let mut session = Session::new();
+        session
+            .push_user_text("earlier turn")
+            .expect("seed message accepted");
+        session.record_compaction("summary", 1);
+        let executor = StaticToolExecutor::new().register("glob_search", |_input: &str| {
+            panic!("the disabled probe must not run glob_search")
+        });
+
+        let mut runtime = ConversationRuntime::new(
+            session,
+            QuietApi,
+            executor,
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_session_health_probe(false);
+
+        runtime.run_turn("hello", None).expect("turn succeeds");
     }
 
     /// A configured root must reach `glob_search` as an explicit `path`,

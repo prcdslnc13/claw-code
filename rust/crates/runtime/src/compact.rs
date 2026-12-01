@@ -3,7 +3,14 @@ use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 const COMPACT_CONTINUATION_PREAMBLE: &str =
     "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n";
 const COMPACT_RECENT_MESSAGES_NOTE: &str = "Recent messages are preserved verbatim.";
-const COMPACT_DIRECT_RESUME_INSTRUCTION: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, and do not preface with continuation text.";
+// Why: no "do not recap" clause. It also stopped models from summarising
+// their findings in the next answer, and the user never sees this summary,
+// so the answer must carry them. `COMPACT_DIRECT_RESUME_INSTRUCTION_V1` is
+// the earlier wording, kept so summaries written with it still parse
+// (`extract_existing_compacted_summary`). The preamble must not change:
+// cherryd matches it by prefix (cherryd `model.rs`, `COMPACTION_PREAMBLE`).
+const COMPACT_DIRECT_RESUME_INSTRUCTION: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary or preface with continuation text. The user cannot see this summary, so state your findings in full when you report.";
+const COMPACT_DIRECT_RESUME_INSTRUCTION_V1: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, and do not preface with continuation text.";
 
 /// Thresholds controlling when and how a session is compacted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +40,12 @@ pub struct CompactionResult {
 /// Roughly estimates the token footprint of the current session transcript.
 #[must_use]
 pub fn estimate_session_tokens(session: &Session) -> usize {
-    session.messages.iter().map(estimate_message_tokens).sum()
+    estimate_messages_tokens(&session.messages)
+}
+
+/// Same estimate as [`estimate_session_tokens`], for a slice of messages.
+pub(crate) fn estimate_messages_tokens(messages: &[ConversationMessage]) -> usize {
+    messages.iter().map(estimate_message_tokens).sum()
 }
 
 /// Returns `true` when the session exceeds the configured compaction budget.
@@ -192,6 +204,13 @@ fn compacted_summary_prefix_len(session: &Session) -> usize {
     )
 }
 
+/// Most recent removed messages listed in a summary's timeline.
+const MAX_TIMELINE_ENTRIES: usize = 20;
+/// Highlight lines a re-compaction carries forward from the previous summary.
+const MAX_CARRIED_HIGHLIGHT_LINES: usize = 40;
+/// Characters of a tool result kept in its timeline entry (head and tail).
+const TOOL_RESULT_SUMMARY_CHARS: usize = 400;
+
 fn summarize_messages(messages: &[ConversationMessage]) -> String {
     let user_messages = messages
         .iter()
@@ -260,7 +279,16 @@ fn summarize_messages(messages: &[ConversationMessage]) -> String {
     }
 
     lines.push("- Key timeline:".to_string());
-    for message in messages {
+    // Why: one line per removed message made the summary as long as the
+    // compaction was large (hundreds of lines after a long tool loop). The
+    // newest entries carry the state the model resumes from; older ones
+    // are counted, not listed. Bounded with merge_compact_summaries; see
+    // `repeated_compaction_keeps_the_summary_bounded`.
+    let skipped = messages.len().saturating_sub(MAX_TIMELINE_ENTRIES);
+    if skipped > 0 {
+        lines.push(format!("  - ({skipped} earlier messages not listed)"));
+    }
+    for message in &messages[skipped..] {
         let role = match message.role {
             MessageRole::System => "system",
             MessageRole::User => "user",
@@ -284,7 +312,17 @@ fn merge_compact_summaries(existing_summary: Option<&str>, new_summary: &str) ->
         return new_summary.to_string();
     };
 
-    let previous_highlights = extract_summary_highlights(existing_summary);
+    let mut previous_highlights = extract_summary_highlights(existing_summary);
+    // Why: every compaction carries all earlier highlights forward and adds
+    // its own, so without a cap the summary grows with each compaction for
+    // the life of the session and eventually fills the window it exists to
+    // save. Keep the newest lines. Tested by
+    // `repeated_compaction_keeps_the_summary_bounded`.
+    if previous_highlights.len() > MAX_CARRIED_HIGHLIGHT_LINES {
+        let dropped = previous_highlights.len() - MAX_CARRIED_HIGHLIGHT_LINES;
+        previous_highlights.drain(..dropped);
+        previous_highlights.insert(0, format!("- ({dropped} older summary lines dropped)"));
+    }
     let new_formatted_summary = format_compact_summary(new_summary);
     let new_highlights = extract_summary_highlights(&new_formatted_summary);
     let new_timeline = extract_summary_timeline(&new_formatted_summary);
@@ -324,12 +362,86 @@ fn summarize_block(block: &ContentBlock) -> String {
             output,
             is_error,
             ..
-        } => format!(
-            "tool_result {tool_name}: {}{output}",
-            if *is_error { "error " } else { "" }
-        ),
+        } => {
+            // Why: a tool result's finding is often at its end (a test
+            // summary, an exit status, the last log line), which a 160-char
+            // head cut off. Keep a longer head and the tail. A bash result
+            // is first reduced to its readable form (exit status, stdout,
+            // stderr; see summarize_bash_output), then bounded the same way,
+            // so the status leads and the end of the output survives. Tested
+            // by `bash_stub_is_head_and_tail_bounded_and_leads_with_exit_code`.
+            let bash = if tool_name == "bash" {
+                summarize_bash_output(output)
+            } else {
+                None
+            };
+            return format!(
+                "tool_result {tool_name}: {}{}",
+                if *is_error { "error " } else { "" },
+                head_and_tail(bash.as_deref().unwrap_or(output), TOOL_RESULT_SUMMARY_CHARS)
+            );
+        }
     };
     truncate_summary(&raw, 160)
+}
+
+/// The first and last `max_chars / 2` characters of `content`, joined by an
+/// ellipsis; `content` itself when it fits.
+fn head_and_tail(content: &str, max_chars: usize) -> String {
+    let total = content.chars().count();
+    if total <= max_chars {
+        return content.to_string();
+    }
+    let half = max_chars / 2;
+    let head = content.chars().take(half).collect::<String>();
+    let tail = content.chars().skip(total - half).collect::<String>();
+    format!("{head} … {tail}")
+}
+
+/// The readable part of a bash tool result (`BashCommandOutput` JSON) for
+/// a compaction stub: exit status first, then stdout, then stderr, line
+/// breaks folded to ` / `. The caller bounds it with `head_and_tail`.
+/// `None` when `output` is not that JSON, so the caller falls back to the
+/// raw text.
+///
+/// Why: when stdout is empty or short, the head of the raw JSON is mostly
+/// keys (`{"stdout":"","stderr":"",…`), and the summary loses whether the
+/// command failed and why. Status leads because it is short and is what
+/// later turns need most, and the head of a head-and-tail cut keeps it.
+/// Old pretty-printed results parse too.
+fn summarize_bash_output(output: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+    let fold = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let stdout = fold(field("stdout")?);
+    let stderr = fold(field("stderr").unwrap_or(""));
+    let mut parts = Vec::new();
+    if let Some(status) = field("returnCodeInterpretation") {
+        parts.push(format!("[{status}]"));
+    }
+    if value
+        .get("interrupted")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        parts.push("[interrupted]".to_string());
+    }
+    if !stdout.is_empty() {
+        parts.push(stdout);
+    }
+    if !stderr.is_empty() {
+        parts.push(format!("stderr: {stderr}"));
+    }
+    if parts.is_empty() {
+        parts.push("(no output)".to_string());
+    }
+    Some(parts.join(" "))
 }
 
 fn collect_recent_role_summaries(
@@ -508,9 +620,13 @@ fn extract_existing_compacted_summary(message: &ConversationMessage) -> Option<S
     let summary = summary
         .split_once(&format!("\n\n{COMPACT_RECENT_MESSAGES_NOTE}"))
         .map_or(summary, |(value, _)| value);
-    let summary = summary
-        .split_once(&format!("\n{COMPACT_DIRECT_RESUME_INSTRUCTION}"))
-        .map_or(summary, |(value, _)| value);
+    let summary = [
+        COMPACT_DIRECT_RESUME_INSTRUCTION,
+        COMPACT_DIRECT_RESUME_INSTRUCTION_V1,
+    ]
+    .iter()
+    .find_map(|instruction| summary.split_once(&format!("\n{instruction}")))
+    .map_or(summary, |(value, _)| value);
     Some(summary.trim().to_string())
 }
 
@@ -561,8 +677,10 @@ fn extract_summary_timeline(summary: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_key_files, compact_session, format_compact_summary,
-        get_compact_continuation_message, infer_pending_work, should_compact, CompactionConfig,
+        collect_key_files, compact_session, extract_existing_compacted_summary,
+        format_compact_summary, get_compact_continuation_message, infer_pending_work,
+        should_compact, CompactionConfig, COMPACT_CONTINUATION_PREAMBLE,
+        COMPACT_DIRECT_RESUME_INSTRUCTION, COMPACT_DIRECT_RESUME_INSTRUCTION_V1,
     };
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 
@@ -704,6 +822,31 @@ mod tests {
     }
 
     #[test]
+    fn parses_summaries_written_with_either_resume_instruction() {
+        // A summary with no preserved tail ends on the instruction itself;
+        // one written before the wording changed must still parse clean.
+        for instruction in [
+            COMPACT_DIRECT_RESUME_INSTRUCTION,
+            COMPACT_DIRECT_RESUME_INSTRUCTION_V1,
+        ] {
+            let text = format!(
+                "{COMPACT_CONTINUATION_PREAMBLE}Summary:\n- Scope: 3 earlier messages compacted.\n{instruction}"
+            );
+            let message = ConversationMessage {
+                role: MessageRole::System,
+                blocks: vec![ContentBlock::Text { text }],
+                usage: None,
+            };
+            assert_eq!(
+                extract_existing_compacted_summary(&message).as_deref(),
+                Some("Summary:\n- Scope: 3 earlier messages compacted.")
+            );
+        }
+        let fresh = get_compact_continuation_message("<summary>x</summary>", true, false);
+        assert!(!fresh.contains("do not recap"));
+    }
+
+    #[test]
     fn ignores_existing_compacted_summary_when_deciding_to_recompact() {
         let summary = "<summary>Conversation summary:\n- Scope: earlier work preserved.\n- Key timeline:\n  - user: large preserved context\n</summary>";
         let mut session = Session::new();
@@ -737,6 +880,134 @@ mod tests {
         });
         assert!(summary.ends_with('…'));
         assert!(summary.chars().count() <= 161);
+    }
+
+    /// F42-118: thirty compactions of a long tool loop must not grow the
+    /// summary without limit (carried highlights and the timeline are both
+    /// capped), and it must stop growing once the caps are reached.
+    #[test]
+    fn repeated_compaction_keeps_the_summary_bounded() {
+        let config = CompactionConfig {
+            preserve_recent_messages: 4,
+            max_estimated_tokens: 0,
+        };
+        let mut session = Session::new();
+        let mut lengths = Vec::new();
+        for round in 0..30 {
+            for step in 0..40 {
+                session
+                    .messages
+                    .push(ConversationMessage::user_text(format!(
+                        "round {round} step {step}: next look at src/file{step}.rs {}",
+                        "detail ".repeat(40)
+                    )));
+                session.messages.push(ConversationMessage::tool_result(
+                    format!("t{round}-{step}"),
+                    "bash",
+                    "output ".repeat(300),
+                    false,
+                ));
+            }
+            let result = compact_session(&session, config);
+            assert!(result.removed_message_count > 0);
+            lengths.push(result.summary.len());
+            session = result.compacted_session;
+        }
+        let max = *lengths.iter().max().expect("30 rounds");
+        assert!(max < 24_000, "summary reached {max} chars: {lengths:?}");
+        assert!(
+            lengths[29] <= lengths[9] + 2_000,
+            "summary still growing after the caps engaged: {lengths:?}"
+        );
+    }
+
+    #[test]
+    fn tool_result_summary_keeps_the_tail_of_long_output() {
+        let block = ContentBlock::ToolResult {
+            tool_use_id: "t1".to_string(),
+            tool_name: "bash".to_string(),
+            output: format!("{}\ntest result: ok. 42 passed", "compiling ".repeat(200)),
+            is_error: false,
+        };
+        let summary = super::summarize_block(&block);
+        assert!(summary.ends_with("test result: ok. 42 passed"), "{summary}");
+        assert!(summary.starts_with("tool_result bash: compiling"));
+        assert!(summary.chars().count() < 450);
+    }
+
+    fn bash_stub(output: &str) -> String {
+        super::summarize_block(&ContentBlock::ToolResult {
+            tool_use_id: "t".into(),
+            tool_name: "bash".into(),
+            output: output.into(),
+            is_error: false,
+        })
+    }
+
+    #[test]
+    fn bash_stub_shows_status_and_output_not_json_keys() {
+        assert_eq!(
+            bash_stub(
+                r#"{"stdout":"","stderr":"","interrupted":false,"noOutputExpected":true,"sandbox":"HOME=./.sandbox-home TMPDIR=./.sandbox-tmp"}"#
+            ),
+            "tool_result bash: (no output)"
+        );
+        assert_eq!(
+            bash_stub(
+                r#"{"stdout":"","stderr":"oops: not found\n","interrupted":false,"returnCodeInterpretation":"exit_code:7"}"#
+            ),
+            "tool_result bash: [exit_code:7] stderr: oops: not found"
+        );
+        assert_eq!(
+            bash_stub(r#"{"stdout":"a\nb\n","stderr":"","interrupted":false}"#),
+            "tool_result bash: a / b"
+        );
+        // Results stored before the compact format are pretty JSON.
+        assert_eq!(
+            bash_stub("{\n  \"stdout\": \"hi\\n\",\n  \"stderr\": \"\",\n  \"rawOutputPath\": null,\n  \"interrupted\": false\n}"),
+            "tool_result bash: hi"
+        );
+        // Not bash JSON (a capped or error string): raw text, as before.
+        assert_eq!(bash_stub("not json"), "tool_result bash: not json");
+    }
+
+    /// F42-117 + F42-118: a long bash result is reduced to its readable
+    /// form and then cut to head and tail, so the stub starts with the exit
+    /// status and still ends with the last stderr line.
+    #[test]
+    fn bash_stub_is_head_and_tail_bounded_and_leads_with_exit_code() {
+        let stdout = (0..500)
+            .map(|line| format!("compiling crate{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let output = serde_json::json!({
+            "stdout": stdout,
+            "stderr": "error[E0308]: mismatched types\nerror: could not compile `runtime`",
+            "interrupted": false,
+            "returnCodeInterpretation": "exit_code:101",
+        })
+        .to_string();
+        assert!(output.len() > 5_000);
+        let stub = bash_stub(&output);
+        assert!(
+            stub.starts_with("tool_result bash: [exit_code:101] compiling crate0 / "),
+            "{stub}"
+        );
+        assert!(stub.contains(" … "), "{stub}");
+        assert!(
+            stub.ends_with(
+                "stderr: error[E0308]: mismatched types / error: could not compile `runtime`"
+            ),
+            "{stub}"
+        );
+        assert!(!stub.contains("\"stdout\""), "{stub}");
+        let prefix = "tool_result bash: ".chars().count();
+        assert!(
+            stub.chars().count()
+                <= prefix + super::TOOL_RESULT_SUMMARY_CHARS + " … ".chars().count(),
+            "{} chars: {stub}",
+            stub.chars().count()
+        );
     }
 
     #[test]

@@ -1906,11 +1906,15 @@ fn has_dangerous_paths(command: &str) -> bool {
     false
 }
 
+// Why: compact JSON, not pretty. The model reads this after every bash
+// call; indentation is context spent per call with nothing to read (see
+// the rule on `runtime::BashCommandOutput`). Human views re-format it
+// (cherry TUI `format_bash_result`, cherry-web `toolresult.js`).
 fn run_bash(input: BashCommandInput) -> Result<String, String> {
     if let Some(output) = workspace_test_branch_preflight(&input.command) {
-        return serde_json::to_string_pretty(&output).map_err(|error| error.to_string());
+        return serde_json::to_string(&output).map_err(|error| error.to_string());
     }
-    serde_json::to_string_pretty(&execute_bash(input).map_err(|error| error.to_string())?)
+    serde_json::to_string(&execute_bash(input).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())
 }
 
@@ -8773,6 +8777,11 @@ mod tests {
         let success_output: serde_json::Value = serde_json::from_str(&success).expect("json");
         assert_eq!(success_output["stdout"], "hello");
         assert_eq!(success_output["interrupted"], false);
+        // Compact result (see `run_bash`): one line, no nulls, no full
+        // sandbox status.
+        assert!(!success.contains('\n'), "not compact: {success}");
+        assert!(!success.contains("null"), "nulls serialized: {success}");
+        assert!(!success.contains("sandboxStatus"), "{success}");
 
         let failure = execute_tool("bash", &json!({ "command": "printf 'oops' >&2; exit 7" }))
             .expect("bash failure should still return structured output");
