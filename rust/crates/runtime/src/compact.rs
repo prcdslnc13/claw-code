@@ -358,11 +358,20 @@ fn summarize_block(block: &ContentBlock) -> String {
         } => {
             // Why: a tool result's finding is often at its end (a test
             // summary, an exit status, the last log line), which a 160-char
-            // head cut off. Keep a longer head and the tail.
+            // head cut off. Keep a longer head and the tail. A bash result
+            // is first reduced to its readable form (exit status, stdout,
+            // stderr; see summarize_bash_output), then bounded the same way,
+            // so the status leads and the end of the output survives. Tested
+            // by `bash_stub_is_head_and_tail_bounded_and_leads_with_exit_code`.
+            let bash = if tool_name == "bash" {
+                summarize_bash_output(output)
+            } else {
+                None
+            };
             return format!(
                 "tool_result {tool_name}: {}{}",
                 if *is_error { "error " } else { "" },
-                head_and_tail(output, TOOL_RESULT_SUMMARY_CHARS)
+                head_and_tail(bash.as_deref().unwrap_or(output), TOOL_RESULT_SUMMARY_CHARS)
             );
         }
     };
@@ -380,6 +389,52 @@ fn head_and_tail(content: &str, max_chars: usize) -> String {
     let head = content.chars().take(half).collect::<String>();
     let tail = content.chars().skip(total - half).collect::<String>();
     format!("{head} … {tail}")
+}
+
+/// The readable part of a bash tool result (`BashCommandOutput` JSON) for
+/// a compaction stub: exit status first, then stdout, then stderr, line
+/// breaks folded to ` / `. The caller bounds it with `head_and_tail`.
+/// `None` when `output` is not that JSON, so the caller falls back to the
+/// raw text.
+///
+/// Why: when stdout is empty or short, the head of the raw JSON is mostly
+/// keys (`{"stdout":"","stderr":"",…`), and the summary loses whether the
+/// command failed and why. Status leads because it is short and is what
+/// later turns need most, and the head of a head-and-tail cut keeps it.
+/// Old pretty-printed results parse too.
+fn summarize_bash_output(output: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+    let fold = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let stdout = fold(field("stdout")?);
+    let stderr = fold(field("stderr").unwrap_or(""));
+    let mut parts = Vec::new();
+    if let Some(status) = field("returnCodeInterpretation") {
+        parts.push(format!("[{status}]"));
+    }
+    if value
+        .get("interrupted")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        parts.push("[interrupted]".to_string());
+    }
+    if !stdout.is_empty() {
+        parts.push(stdout);
+    }
+    if !stderr.is_empty() {
+        parts.push(format!("stderr: {stderr}"));
+    }
+    if parts.is_empty() {
+        parts.push("(no output)".to_string());
+    }
+    Some(parts.join(" "))
 }
 
 fn collect_recent_role_summaries(
@@ -840,6 +895,81 @@ mod tests {
         assert!(summary.ends_with("test result: ok. 42 passed"), "{summary}");
         assert!(summary.starts_with("tool_result bash: compiling"));
         assert!(summary.chars().count() < 450);
+    }
+
+    fn bash_stub(output: &str) -> String {
+        super::summarize_block(&ContentBlock::ToolResult {
+            tool_use_id: "t".into(),
+            tool_name: "bash".into(),
+            output: output.into(),
+            is_error: false,
+        })
+    }
+
+    #[test]
+    fn bash_stub_shows_status_and_output_not_json_keys() {
+        assert_eq!(
+            bash_stub(
+                r#"{"stdout":"","stderr":"","interrupted":false,"noOutputExpected":true,"sandbox":"HOME=./.sandbox-home TMPDIR=./.sandbox-tmp"}"#
+            ),
+            "tool_result bash: (no output)"
+        );
+        assert_eq!(
+            bash_stub(
+                r#"{"stdout":"","stderr":"oops: not found\n","interrupted":false,"returnCodeInterpretation":"exit_code:7"}"#
+            ),
+            "tool_result bash: [exit_code:7] stderr: oops: not found"
+        );
+        assert_eq!(
+            bash_stub(r#"{"stdout":"a\nb\n","stderr":"","interrupted":false}"#),
+            "tool_result bash: a / b"
+        );
+        // Results stored before the compact format are pretty JSON.
+        assert_eq!(
+            bash_stub("{\n  \"stdout\": \"hi\\n\",\n  \"stderr\": \"\",\n  \"rawOutputPath\": null,\n  \"interrupted\": false\n}"),
+            "tool_result bash: hi"
+        );
+        // Not bash JSON (a capped or error string): raw text, as before.
+        assert_eq!(bash_stub("not json"), "tool_result bash: not json");
+    }
+
+    /// F42-117 + F42-118: a long bash result is reduced to its readable
+    /// form and then cut to head and tail, so the stub starts with the exit
+    /// status and still ends with the last stderr line.
+    #[test]
+    fn bash_stub_is_head_and_tail_bounded_and_leads_with_exit_code() {
+        let stdout = (0..500)
+            .map(|line| format!("compiling crate{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let output = serde_json::json!({
+            "stdout": stdout,
+            "stderr": "error[E0308]: mismatched types\nerror: could not compile `runtime`",
+            "interrupted": false,
+            "returnCodeInterpretation": "exit_code:101",
+        })
+        .to_string();
+        assert!(output.len() > 5_000);
+        let stub = bash_stub(&output);
+        assert!(
+            stub.starts_with("tool_result bash: [exit_code:101] compiling crate0 / "),
+            "{stub}"
+        );
+        assert!(stub.contains(" … "), "{stub}");
+        assert!(
+            stub.ends_with(
+                "stderr: error[E0308]: mismatched types / error: could not compile `runtime`"
+            ),
+            "{stub}"
+        );
+        assert!(!stub.contains("\"stdout\""), "{stub}");
+        let prefix = "tool_result bash: ".chars().count();
+        assert!(
+            stub.chars().count()
+                <= prefix + super::TOOL_RESULT_SUMMARY_CHARS + " … ".chars().count(),
+            "{} chars: {stub}",
+            stub.chars().count()
+        );
     }
 
     #[test]

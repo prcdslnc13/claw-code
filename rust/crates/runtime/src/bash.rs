@@ -36,35 +36,91 @@ pub struct BashCommandInput {
 }
 
 /// Output returned from a bash tool invocation.
+///
+/// Why: this JSON is what the model reads after every bash call, so its
+/// size is context spent per call. `None` fields are omitted rather than
+/// sent as `null`, and the sandbox is a one-line summary rather than the
+/// full `SandboxStatus` (about 1,040 bytes per trivial call became about
+/// 120; claw-code 76b1ced). `stdout`, `stderr` and `interrupted` are
+/// always present: readers (cherry TUI, cherry-web, `compact.rs` stubs)
+/// key on them. Serialize with compact `serde_json::to_string` (see
+/// `tools::run_bash`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BashCommandOutput {
     pub stdout: String,
     pub stderr: String,
-    #[serde(rename = "rawOutputPath")]
+    #[serde(rename = "rawOutputPath", skip_serializing_if = "Option::is_none")]
     pub raw_output_path: Option<String>,
     pub interrupted: bool,
-    #[serde(rename = "isImage")]
+    #[serde(rename = "isImage", skip_serializing_if = "Option::is_none")]
     pub is_image: Option<bool>,
-    #[serde(rename = "backgroundTaskId")]
+    #[serde(rename = "backgroundTaskId", skip_serializing_if = "Option::is_none")]
     pub background_task_id: Option<String>,
-    #[serde(rename = "backgroundedByUser")]
+    #[serde(rename = "backgroundedByUser", skip_serializing_if = "Option::is_none")]
     pub backgrounded_by_user: Option<bool>,
-    #[serde(rename = "assistantAutoBackgrounded")]
+    #[serde(
+        rename = "assistantAutoBackgrounded",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub assistant_auto_backgrounded: Option<bool>,
-    #[serde(rename = "dangerouslyDisableSandbox")]
+    #[serde(
+        rename = "dangerouslyDisableSandbox",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub dangerously_disable_sandbox: Option<bool>,
-    #[serde(rename = "returnCodeInterpretation")]
+    #[serde(
+        rename = "returnCodeInterpretation",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub return_code_interpretation: Option<String>,
-    #[serde(rename = "noOutputExpected")]
+    #[serde(rename = "noOutputExpected", skip_serializing_if = "Option::is_none")]
     pub no_output_expected: Option<bool>,
-    #[serde(rename = "structuredContent")]
+    #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Vec<serde_json::Value>>,
-    #[serde(rename = "persistedOutputPath")]
+    #[serde(
+        rename = "persistedOutputPath",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub persisted_output_path: Option<String>,
-    #[serde(rename = "persistedOutputSize")]
+    #[serde(
+        rename = "persistedOutputSize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub persisted_output_size: Option<u64>,
-    #[serde(rename = "sandboxStatus")]
+    /// Serialized as `"sandbox": "<one line>"` (`SandboxStatus::summary_line`),
+    /// omitted when the sandbox changed nothing about how the command ran.
+    /// Why: keep it, not drop it. With the sandbox on (claw's default, and
+    /// cherryd does not turn it off) every command runs with `HOME` and
+    /// `TMPDIR` remapped into the working directory, so `~/x` and `gh`/git
+    /// credentials silently resolve elsewhere; this line is the model's
+    /// only clue. The full status stays on the struct for Rust callers but
+    /// is not read back from JSON (`skip_deserializing`).
+    #[serde(
+        rename = "sandbox",
+        serialize_with = "serialize_sandbox_summary",
+        skip_serializing_if = "sandbox_summary_is_empty",
+        skip_deserializing
+    )]
     pub sandbox_status: Option<SandboxStatus>,
+}
+
+#[allow(clippy::ref_option)] // serde's `serialize_with` passes `&Option<T>`.
+fn serialize_sandbox_summary<S: serde::Serializer>(
+    status: &Option<SandboxStatus>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match status.as_ref().and_then(SandboxStatus::summary_line) {
+        Some(line) => serializer.serialize_str(&line),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[allow(clippy::ref_option)]
+fn sandbox_summary_is_empty(status: &Option<SandboxStatus>) -> bool {
+    status
+        .as_ref()
+        .and_then(SandboxStatus::summary_line)
+        .is_none()
 }
 
 /// Executes a shell command with the requested sandbox settings.
@@ -313,8 +369,9 @@ fn prepare_sandbox_dirs(cwd: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{execute_bash, BashCommandInput};
+    use super::{execute_bash, BashCommandInput, BashCommandOutput};
     use crate::sandbox::FilesystemIsolationMode;
+    use crate::sandbox::SandboxStatus;
 
     #[test]
     fn executes_simple_command() {
@@ -352,6 +409,69 @@ mod tests {
         .expect("bash command should execute");
 
         assert!(!output.sandbox_status.expect("sandbox status").enabled);
+    }
+
+    fn trivial_output(stdout: &str, sandbox: Option<SandboxStatus>) -> BashCommandOutput {
+        BashCommandOutput {
+            stdout: stdout.into(),
+            stderr: String::new(),
+            raw_output_path: None,
+            interrupted: false,
+            is_image: None,
+            background_task_id: None,
+            backgrounded_by_user: None,
+            assistant_auto_backgrounded: None,
+            dangerously_disable_sandbox: None,
+            return_code_interpretation: None,
+            no_output_expected: Some(stdout.is_empty()),
+            structured_content: None,
+            persisted_output_path: None,
+            persisted_output_size: None,
+            sandbox_status: sandbox,
+        }
+    }
+
+    /// Backs the size rule on `BashCommandOutput`: no `null`s, the sandbox
+    /// as one string, and a trivial result well under 250 bytes.
+    #[test]
+    fn bash_output_json_is_compact() {
+        let remapped = SandboxStatus {
+            enabled: true,
+            filesystem_active: true,
+            fallback_reason: Some("namespace isolation unavailable".into()),
+            ..SandboxStatus::default()
+        };
+        let json = serde_json::to_string(&trivial_output("", Some(remapped))).unwrap();
+        assert_eq!(
+            json,
+            r#"{"stdout":"","stderr":"","interrupted":false,"noOutputExpected":true,"sandbox":"HOME=./.sandbox-home TMPDIR=./.sandbox-tmp"}"#
+        );
+        assert!(json.len() < 250, "{} bytes: {json}", json.len());
+        assert!(!json.contains("null"));
+
+        // A sandbox that changed nothing leaves no key at all.
+        let inert =
+            serde_json::to_string(&trivial_output("hi\n", Some(SandboxStatus::default()))).unwrap();
+        assert_eq!(
+            inert,
+            r#"{"stdout":"hi\n","stderr":"","interrupted":false,"noOutputExpected":false}"#
+        );
+    }
+
+    #[test]
+    fn bash_output_round_trips_without_sandbox_status() {
+        let out = trivial_output(
+            "x",
+            Some(SandboxStatus {
+                enabled: true,
+                filesystem_active: true,
+                ..SandboxStatus::default()
+            }),
+        );
+        let json = serde_json::to_string(&out).unwrap();
+        let back: BashCommandOutput = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.stdout, "x");
+        assert_eq!(back.sandbox_status, None);
     }
 }
 
