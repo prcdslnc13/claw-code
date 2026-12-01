@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 use telemetry::SessionTracer;
 
 use crate::compact::{
-    compact_session, estimate_messages_tokens, estimate_session_tokens, CompactionConfig,
-    CompactionResult,
+    compact_session, estimate_messages_tokens, estimate_session_tokens, trim_tool_results,
+    CompactionConfig, CompactionResult, ToolResultTrim,
 };
 use crate::config::RuntimeFeatureConfig;
 use crate::hooks::{HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner};
@@ -19,6 +19,16 @@ use crate::usage::{TokenUsage, UsageTracker};
 
 const DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD: u32 = 100_000;
 const AUTO_COMPACTION_THRESHOLD_ENV_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS";
+/// Where a context fit aims the request, as a share of the auto-compaction
+/// threshold, when compaction alone leaves it above that share.
+///
+/// Why: the projection is a chars/4 estimate that leaves out the system
+/// prompt and tool schemas, and code tokenizes denser than 4 bytes a token
+/// (F42-150: ~175K estimated was 202,643 real on Qwen3.8). Landing at 70%
+/// leaves room for that error plus the model's reply, and is the same share
+/// cherryd's overflow recovery retunes the threshold to. Tested by
+/// `trims_a_batch_of_tool_results_compaction_cannot_reach`.
+const CONTEXT_FIT_TARGET_PERCENT: u64 = 70;
 
 /// Fully assembled request payload sent to the upstream model client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +138,30 @@ pub struct AutoCompactionEvent {
     pub removed_message_count: usize,
 }
 
+/// What one context fit did to the history before a model call: the
+/// compaction, the tool results trimmed after it, and the projected size
+/// either side. Sizes are in projection units (the last reported prompt
+/// plus a chars/4 estimate of what was appended since; see
+/// `projected_context_tokens`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextFit {
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    /// The auto-compaction threshold the fit ran against.
+    pub limit_tokens: u64,
+    pub removed_message_count: usize,
+    pub tool_results_trimmed: usize,
+    pub bytes_elided: usize,
+}
+
+impl ContextFit {
+    /// The projected request is under the limit.
+    #[must_use]
+    pub fn fits(&self) -> bool {
+        self.tokens_after < self.limit_tokens
+    }
+}
+
 /// Coordinates the model loop, tool execution, hooks, and session updates.
 pub struct ConversationRuntime<C, T> {
     session: Session,
@@ -159,6 +193,8 @@ pub struct ConversationRuntime<C, T> {
     /// session shape it was measured against. `None` until a call reports
     /// usage, and after anything rewrites the history (compaction).
     context_baseline: Option<ContextBaseline>,
+    /// Told about every automatic context fit, before the call it was for.
+    context_fit_reporter: Option<Box<dyn FnMut(&ContextFit)>>,
 }
 
 /// The prompt size the provider reported for one request, keyed to the
@@ -228,7 +264,21 @@ where
             health_probe_root: None,
             health_probe_enabled: true,
             context_baseline: None,
+            context_fit_reporter: None,
         }
+    }
+
+    /// Call `reporter` with every automatic context fit (compaction, tool
+    /// results trimmed, or both), right before the model call it made room
+    /// for. An embedder uses it to report the numbers; nothing in it can
+    /// change the fit.
+    #[must_use]
+    pub fn with_context_fit_reporter(
+        mut self,
+        reporter: impl FnMut(&ContextFit) + 'static,
+    ) -> Self {
+        self.context_fit_reporter = Some(Box::new(reporter));
+        self
     }
 
     /// Turn the post-compaction health canary on or off (on by default).
@@ -439,8 +489,10 @@ where
             // message) is only in the history now, so a check placed after
             // the reply let the next prompt reach the server over the
             // window. `maybe_auto_compact` projects the size from the last
-            // reported prompt plus an estimate of what was appended since.
-            if let Some(compaction) = self.maybe_auto_compact() {
+            // reported prompt plus an estimate of what was appended since,
+            // and trims tool results inside the preserved window when
+            // compaction alone cannot bring it down (F42-150).
+            if let Some(compaction) = self.maybe_auto_compact(true) {
                 auto_compaction = Some(compaction);
             }
 
@@ -506,8 +558,11 @@ where
                 // does not end with the history over the threshold (#3106).
                 // The top-of-loop check would catch it on the next turn's
                 // first call, but an embedder that persists or reports the
-                // session between turns would see it oversized.
-                if let Some(compaction) = self.maybe_auto_compact() {
+                // session between turns would see it oversized. It does not
+                // trim tool results: no call is waiting on the room, the
+                // next call's check trims if it still needs to, and a trim
+                // here could cut what a compaction there would summarize.
+                if let Some(compaction) = self.maybe_auto_compact(false) {
                     auto_compaction = Some(compaction);
                 }
                 break;
@@ -666,9 +721,63 @@ where
         self.session
     }
 
-    fn maybe_auto_compact(&mut self) -> Option<AutoCompactionEvent> {
-        let current_context_tokens = projected_context_tokens(self.context_baseline, &self.session);
-        if current_context_tokens < u64::from(self.auto_compaction_input_tokens_threshold) {
+    /// Trim oversized tool results so the projected request lands at the
+    /// fit target (70% of the auto-compaction threshold), for an embedder's
+    /// overflow recovery after it compacted. `None` when the projection is
+    /// already there or nothing could be trimmed. Not reported to the
+    /// context-fit reporter: the embedder reports its own recovery.
+    pub fn trim_tool_results_to_fit(&mut self) -> Option<ContextFit> {
+        let before = projected_context_tokens(self.context_baseline, &self.session);
+        let trim = self.trim_tool_results_to_target();
+        (trim.results_trimmed > 0).then(|| ContextFit {
+            tokens_before: before,
+            tokens_after: projected_context_tokens(self.context_baseline, &self.session),
+            limit_tokens: u64::from(self.auto_compaction_input_tokens_threshold),
+            removed_message_count: 0,
+            tool_results_trimmed: trim.results_trimmed,
+            bytes_elided: trim.bytes_elided,
+        })
+    }
+
+    fn fit_target(&self) -> u64 {
+        u64::from(self.auto_compaction_input_tokens_threshold) * CONTEXT_FIT_TARGET_PERCENT / 100
+    }
+
+    /// Why: trimming is the last resort, run only when the projection is
+    /// over the threshold and compaction could not bring it to the target.
+    /// A result the server has already seen is part of its cached prefix,
+    /// so cutting it costs a re-prefill from that message on; results
+    /// appended since the last call are cut first (`trim_tool_results`).
+    /// After a compaction the whole prefix is new anyway, so all results
+    /// are fair game. A cut inside the reported prefix lowers the baseline
+    /// by the estimate of what was cut, so the projection stays anchored on
+    /// the provider's real count.
+    fn trim_tool_results_to_target(&mut self) -> ToolResultTrim {
+        let target = self.fit_target();
+        let projected = projected_context_tokens(self.context_baseline, &self.session);
+        if projected <= target {
+            return ToolResultTrim::default();
+        }
+        let baseline = self
+            .context_baseline
+            .filter(|base| baseline_applies(*base, &self.session));
+        let protect_before = baseline.map_or(0, |base| base.message_count);
+        let prefix_before = estimate_messages_tokens(&self.session.messages[..protect_before]);
+        let excess = usize::try_from(projected - target).unwrap_or(usize::MAX);
+        let trim = trim_tool_results(&mut self.session.messages, excess, protect_before);
+        if let Some(mut base) = baseline {
+            let prefix_after = estimate_messages_tokens(&self.session.messages[..protect_before]);
+            base.prompt_tokens = base
+                .prompt_tokens
+                .saturating_sub(prefix_before.saturating_sub(prefix_after) as u64);
+            self.context_baseline = Some(base);
+        }
+        trim
+    }
+
+    fn maybe_auto_compact(&mut self, trim: bool) -> Option<AutoCompactionEvent> {
+        let before = projected_context_tokens(self.context_baseline, &self.session);
+        if before < u64::from(self.auto_compaction_input_tokens_threshold) {
             return None;
         }
 
@@ -679,17 +788,34 @@ where
                 ..CompactionConfig::default()
             },
         );
-
-        if result.removed_message_count == 0 {
+        let removed = result.removed_message_count;
+        if removed > 0 {
+            self.session = result.compacted_session;
+            // The reported prompt measured the history just replaced.
+            self.context_baseline = None;
+            self.health_probe_pending = true;
+        }
+        let trimmed = if trim {
+            self.trim_tool_results_to_target()
+        } else {
+            ToolResultTrim::default()
+        };
+        if removed == 0 && trimmed.results_trimmed == 0 {
             return None;
         }
-
-        self.session = result.compacted_session;
-        // The reported prompt measured the history just replaced.
-        self.context_baseline = None;
-        self.health_probe_pending = true;
-        Some(AutoCompactionEvent {
-            removed_message_count: result.removed_message_count,
+        let fit = ContextFit {
+            tokens_before: before,
+            tokens_after: projected_context_tokens(self.context_baseline, &self.session),
+            limit_tokens: u64::from(self.auto_compaction_input_tokens_threshold),
+            removed_message_count: removed,
+            tool_results_trimmed: trimmed.results_trimmed,
+            bytes_elided: trimmed.bytes_elided,
+        };
+        if let Some(reporter) = self.context_fit_reporter.as_mut() {
+            reporter(&fit);
+        }
+        (removed > 0).then_some(AutoCompactionEvent {
+            removed_message_count: removed,
         })
     }
 
@@ -838,15 +964,18 @@ fn compaction_count(session: &Session) -> u32 {
 /// in the embedder stays the backstop for that error.
 fn projected_context_tokens(baseline: Option<ContextBaseline>, session: &Session) -> u64 {
     match baseline {
-        Some(base)
-            if base.message_count <= session.messages.len()
-                && base.compaction_count == compaction_count(session) =>
-        {
+        Some(base) if baseline_applies(base, session) => {
             base.prompt_tokens
                 + estimate_messages_tokens(&session.messages[base.message_count..]) as u64
         }
         _ => estimate_session_tokens(session) as u64,
     }
+}
+
+/// The baseline was measured on this session's current history.
+fn baseline_applies(base: ContextBaseline, session: &Session) -> bool {
+    base.message_count <= session.messages.len()
+        && base.compaction_count == compaction_count(session)
 }
 
 fn build_assistant_message(
@@ -1840,6 +1969,288 @@ mod tests {
             runtime.api_client_mut().second_request_opened_with,
             Some(MessageRole::System),
             "the request after the tool output must already be compacted"
+        );
+    }
+
+    /// One `read_file` result of `bytes`, shaped like claw's JSON output.
+    fn read_file_output(i: usize, bytes: usize) -> String {
+        let head = format!(
+            "{{\"type\":\"text\",\"file\":{{\"filePath\":\"/src/file{i}.rs\",\"content\":\""
+        );
+        let tail = format!("\",\"numLines\":1400,\"startLine\":1,\"totalLines\":1400}}}} END{i}");
+        format!(
+            "{head}{}{tail}",
+            "fn x() {}\\n".repeat((bytes - head.len() - tail.len()) / 11)
+        )
+    }
+
+    /// Answers the first call with a batch of `files` `read_file` calls
+    /// (none: text) and every later call with text, reporting `prompt_tokens` as the prompt size;
+    /// keeps every request.
+    struct BatchReadApi {
+        files: usize,
+        prompt_tokens: u32,
+        requests: Vec<ApiRequest>,
+    }
+
+    impl ApiClient for BatchReadApi {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.requests.push(request);
+            let usage = AssistantEvent::Usage(TokenUsage {
+                input_tokens: self.prompt_tokens,
+                output_tokens: 10,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+            });
+            if self.requests.len() == 1 && self.files > 0 {
+                let mut events = (0..self.files)
+                    .map(|i| AssistantEvent::ToolUse {
+                        id: format!("read-{i}"),
+                        name: "read_file".to_string(),
+                        input: format!("{{\"path\":\"file{i}.rs\"}}"),
+                    })
+                    .collect::<Vec<_>>();
+                events.extend([usage, AssistantEvent::MessageStop]);
+                return Ok(events);
+            }
+            Ok(vec![
+                AssistantEvent::TextDelta("done".to_string()),
+                usage,
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    fn request_tokens(request: &ApiRequest) -> usize {
+        estimate_messages_tokens(&request.messages)
+            + request
+                .system_prompt
+                .iter()
+                .map(|s| s.len() / 4)
+                .sum::<usize>()
+    }
+
+    fn tool_outputs(request: &ApiRequest) -> Vec<&str> {
+        request
+            .messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn batch_executor(files: usize, bytes: usize) -> StaticToolExecutor {
+        let counter = Arc::new(AtomicUsize::new(0));
+        StaticToolExecutor::new().register("read_file", move |_input| {
+            let i = counter.fetch_add(1, Ordering::Relaxed);
+            assert!(i < files, "extra read");
+            Ok(read_file_output(i, bytes))
+        })
+    }
+
+    /// Regression (F42-150, F42-Studio1 session 102): twelve ~58 KB
+    /// `read_file` results in one batch sit inside compaction's preserved
+    /// window, so compaction summarized one older message and the next
+    /// request still carried ~175K estimated tokens (202,643 real) against
+    /// a 140K limit. The fit now trims those results until the request is
+    /// at the 70% target, and every one keeps its head and tail.
+    #[test]
+    fn trims_a_batch_of_tool_results_compaction_cannot_reach() {
+        let mut session = Session::new();
+        session.push_user_text("earlier question").expect("seed");
+        session
+            .push_message(crate::session::ConversationMessage::assistant(vec![
+                ContentBlock::Text {
+                    text: "earlier answer".to_string(),
+                },
+            ]))
+            .expect("seed");
+        let fits = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&fits);
+        let mut runtime = ConversationRuntime::new(
+            session,
+            BatchReadApi {
+                files: 12,
+                prompt_tokens: 6_000,
+                requests: Vec::new(),
+            },
+            batch_executor(12, 58_000),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["s".repeat(20_000)],
+        )
+        .with_auto_compaction_input_tokens_threshold(140_000)
+        .with_context_fit_reporter(move |fit| seen.lock().unwrap().push(*fit));
+
+        runtime
+            .run_turn("read these twelve files", None)
+            .expect("turn should succeed");
+
+        let requests = &runtime.api_client_mut().requests;
+        assert_eq!(requests.len(), 2);
+        let next = &requests[1];
+        let tokens = request_tokens(next);
+        assert!(
+            tokens < 140_000 * 70 / 100 + 5_000,
+            "request after the batch is ~{tokens} tokens against a 140K limit"
+        );
+        assert_eq!(
+            next.messages[0].role,
+            MessageRole::System,
+            "compacted first"
+        );
+        let outputs = tool_outputs(next);
+        assert_eq!(outputs.len(), 12);
+        for (i, output) in outputs.iter().enumerate() {
+            assert!(
+                output.contains("elided to fit the context window"),
+                "result {i} not cut"
+            );
+            assert!(
+                output.starts_with("{\"type\":\"text\""),
+                "result {i} lost its head"
+            );
+            assert!(
+                output.ends_with(&format!("END{i}")),
+                "result {i} lost its tail"
+            );
+        }
+
+        let fits = fits.lock().unwrap();
+        assert_eq!(fits.len(), 1, "one fit, before the second call: {fits:?}");
+        let fit = fits[0];
+        assert!(fit.tokens_before > 140_000, "{fit:?}");
+        assert!(fit.tokens_after <= 140_000 * 70 / 100, "{fit:?}");
+        assert!(fit.fits());
+        assert_eq!(fit.tool_results_trimmed, 12);
+        assert!(fit.removed_message_count >= 1);
+        assert!(fit.bytes_elided > 300_000, "{fit:?}");
+        // The trimmed history is what the runtime keeps: the next turn's
+        // requests share it instead of trimming again.
+        assert!(tool_outputs(&ApiRequest {
+            system_prompt: Vec::new(),
+            messages: runtime.session().messages.clone(),
+        })
+        .iter()
+        .all(|o| o.contains("elided to fit")));
+    }
+
+    /// A restarted cherryd rebuilds history from its log with each tool
+    /// call as its own assistant message and every result in full. The same
+    /// fit runs before the first request, so it lands under the limit.
+    #[test]
+    fn a_history_rebuilt_with_full_results_fits_on_its_first_request() {
+        let mut session = Session::new();
+        session
+            .push_user_text("read these twelve files")
+            .expect("seed");
+        for i in 0..12 {
+            session
+                .push_message(crate::session::ConversationMessage::assistant(vec![
+                    ContentBlock::ToolUse {
+                        id: format!("read-{i}"),
+                        name: "read_file".to_string(),
+                        input: "{}".to_string(),
+                    },
+                ]))
+                .expect("seed");
+            session
+                .push_message(crate::session::ConversationMessage::tool_result(
+                    format!("read-{i}"),
+                    "read_file",
+                    read_file_output(i, 58_000),
+                    false,
+                ))
+                .expect("seed");
+        }
+        let mut runtime = ConversationRuntime::new(
+            session,
+            BatchReadApi {
+                files: 0,
+                prompt_tokens: 6_000,
+                requests: Vec::new(),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(140_000);
+
+        runtime.run_turn("what did they say?", None).expect("turn");
+
+        let first = &runtime.api_client_mut().requests[0];
+        let tokens = request_tokens(first);
+        assert!(
+            tokens < 140_000 * 70 / 100,
+            "first request after restart: ~{tokens}"
+        );
+    }
+
+    /// Trimming only runs over the threshold: below it, the history (and so
+    /// the server's cached prefix) is left as it is.
+    #[test]
+    fn leaves_tool_results_whole_under_the_threshold() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            BatchReadApi {
+                files: 3,
+                prompt_tokens: 2_000,
+                requests: Vec::new(),
+            },
+            batch_executor(3, 58_000),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(140_000);
+
+        runtime.run_turn("read three", None).expect("turn");
+
+        let outputs = tool_outputs(&runtime.api_client_mut().requests[1]);
+        assert_eq!(outputs.len(), 3);
+        assert!(outputs
+            .iter()
+            .all(|o| !o.contains("elided") && o.len() > 57_000));
+    }
+
+    /// The embedder's overflow recovery trims to the same target; nothing
+    /// is trimmed when the projection is already there.
+    #[test]
+    fn trim_tool_results_to_fit_lands_on_the_target() {
+        let mut session = Session::new();
+        session.push_user_text("go").expect("seed");
+        for i in 0..6 {
+            session
+                .push_message(crate::session::ConversationMessage::tool_result(
+                    format!("t{i}"),
+                    "read_file",
+                    read_file_output(i, 58_000),
+                    false,
+                ))
+                .expect("seed");
+        }
+        let mut runtime = ConversationRuntime::new(
+            session,
+            BatchReadApi {
+                files: 0,
+                prompt_tokens: 1,
+                requests: Vec::new(),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            Vec::new(),
+        )
+        .with_auto_compaction_input_tokens_threshold(60_000);
+
+        let fit = runtime.trim_tool_results_to_fit().expect("over the target");
+        assert!(fit.tokens_before > 80_000);
+        assert!(fit.tokens_after <= 42_000, "{fit:?}");
+        assert_eq!(fit.tool_results_trimmed, 6);
+        assert_eq!(
+            runtime.trim_tool_results_to_fit(),
+            None,
+            "already at the target"
         );
     }
 
