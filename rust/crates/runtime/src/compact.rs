@@ -333,7 +333,11 @@ fn merge_compact_summaries(existing_summary: Option<&str>, new_summary: &str) ->
     // "- Previously compacted context:" or the nesting compounds with each
     // compaction cycle, inflating the summary by ~depth * overhead per turn.
     if !previous_highlights.is_empty() {
-        lines.extend(previous_highlights.into_iter().map(|line| format!("- {line}")));
+        lines.extend(
+            previous_highlights
+                .into_iter()
+                .map(|line| format!("- {line}")),
+        );
     }
 
     if !new_highlights.is_empty() {
@@ -388,14 +392,251 @@ fn summarize_block(block: &ContentBlock) -> String {
 /// The first and last `max_chars / 2` characters of `content`, joined by an
 /// ellipsis; `content` itself when it fits.
 fn head_and_tail(content: &str, max_chars: usize) -> String {
-    let total = content.chars().count();
-    if total <= max_chars {
-        return content.to_string();
+    match head_tail_parts(content, max_chars) {
+        Some((head, tail)) => format!("{head} … {tail}"),
+        None => content.to_string(),
+    }
+}
+
+/// The first and last `max_chars / 2` characters of `content`, or `None`
+/// when it is no longer than `max_chars`.
+fn head_tail_parts(content: &str, max_chars: usize) -> Option<(&str, &str)> {
+    if content.chars().count() <= max_chars {
+        return None;
     }
     let half = max_chars / 2;
-    let head = content.chars().take(half).collect::<String>();
-    let tail = content.chars().skip(total - half).collect::<String>();
-    format!("{head} … {tail}")
+    Some((char_prefix(content, half), char_suffix(content, half)))
+}
+
+/// The first `n` characters of `s` (all of it when shorter).
+fn char_prefix(s: &str, n: usize) -> &str {
+    s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
+}
+
+/// The last `n` characters of `s` (all of it when shorter).
+fn char_suffix(s: &str, n: usize) -> &str {
+    let count = s.chars().count();
+    if count <= n {
+        return s;
+    }
+    s.char_indices().nth(count - n).map_or(s, |(i, _)| &s[i..])
+}
+
+/// Fewest characters a trimmed tool result keeps, head and tail together.
+const MIN_TRIMMED_TOOL_RESULT_CHARS: usize = 2_000;
+/// Opens the marker a trimmed tool result carries where its middle was.
+const ELISION_OPEN: &str = "\n\n[… ";
+/// Follows the elided size in the marker; also how a trimmed result is
+/// recognised when it is trimmed again.
+const ELISION_PHRASE: &str = " KB of this tool result elided to fit the context window";
+const ELISION_CLOSE: &str = " …]\n\n";
+
+/// What [`trim_tool_results`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolResultTrim {
+    /// Tool results cut (or cut further) in this pass.
+    pub results_trimmed: usize,
+    /// Bytes removed from the history in this pass.
+    pub bytes_elided: usize,
+    /// Estimated tokens saved, in [`estimate_session_tokens`] units.
+    pub tokens_saved: usize,
+    /// Index of the earliest message changed.
+    pub first_message: Option<usize>,
+}
+
+/// Cut oversized tool results to a head and a tail, with a marker the
+/// model reads in place of the middle, until about `tokens_to_save`
+/// estimated tokens are gone. Only `ToolResult` blocks change.
+///
+/// Why: compaction summarizes only messages older than its preserved
+/// window, and one batch of tool calls is a single assistant message plus
+/// its results, all inside that window. Twelve 58 KB `read_file` results
+/// went to the server as a 202,643-token request against a 140K limit
+/// after compaction had "succeeded" (F42-150). How the cut is chosen:
+///
+/// - **Largest first, by a common cap.** Every candidate is cut to the
+///   same length, the longest that saves enough, so small results stay
+///   whole and every large one keeps an equal head and tail. Cutting the
+///   oldest whole first would leave the model some files intact and
+///   others reduced to 2 KB, with no way to tell which mattered.
+/// - **Results the server has not seen first.** Messages at or after
+///   `protect_before` were never sent, so cutting them costs no KV-cache
+///   reuse; a cut before it invalidates the server's cached prefix from
+///   that message on. Already-sent results are cut only when the unsent
+///   ones cannot save enough, and then all are capped alike. Pass 0 when
+///   the prefix is already rewritten (a compaction this call).
+/// - **A floor.** No result is cut below `MIN_TRIMMED_TOOL_RESULT_CHARS`;
+///   when even that is not enough, all are cut to the floor and the caller
+///   sees fewer tokens saved than asked for.
+///
+/// The head and tail are at least 1,000 characters each, so a later
+/// compaction's 400-character stub of a trimmed result is the same as the
+/// full result's (`trimmed_result_compacts_to_the_same_stub`), and a
+/// history rebuilt from untrimmed logs summarizes identically.
+pub fn trim_tool_results(
+    messages: &mut [ConversationMessage],
+    tokens_to_save: usize,
+    protect_before: usize,
+) -> ToolResultTrim {
+    if tokens_to_save == 0 {
+        return ToolResultTrim::default();
+    }
+    let all: Vec<(usize, usize)> = messages
+        .iter()
+        .enumerate()
+        .flat_map(|(mi, message)| {
+            message
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| {
+                    matches!(block, ContentBlock::ToolResult { output, .. }
+                        if output.len() > MIN_TRIMMED_TOOL_RESULT_CHARS)
+                })
+                .map(move |(bi, _)| (mi, bi))
+        })
+        .collect();
+    let unsent: Vec<(usize, usize)> = all
+        .iter()
+        .copied()
+        .filter(|(mi, _)| *mi >= protect_before)
+        .collect();
+
+    let mut sets = Vec::new();
+    if protect_before > 0 && !unsent.is_empty() && unsent.len() < all.len() {
+        sets.push(unsent);
+    }
+    sets.push(all);
+    let last = sets.len() - 1;
+    for (i, set) in sets.iter().enumerate() {
+        let floor_saving = saving_at(messages, set, MIN_TRIMMED_TOOL_RESULT_CHARS);
+        if floor_saving < tokens_to_save && i < last {
+            continue;
+        }
+        let cap = if floor_saving < tokens_to_save {
+            MIN_TRIMMED_TOOL_RESULT_CHARS
+        } else {
+            largest_cap_saving(messages, set, tokens_to_save)
+        };
+        return apply_cap(messages, set, cap);
+    }
+    ToolResultTrim::default()
+}
+
+/// The largest cap (characters per result) that still saves
+/// `tokens_to_save`. `saving_at` only grows as the cap shrinks, and the
+/// floor is known to save enough.
+fn largest_cap_saving(
+    messages: &[ConversationMessage],
+    set: &[(usize, usize)],
+    tokens_to_save: usize,
+) -> usize {
+    let longest = set
+        .iter()
+        .filter_map(|&(mi, bi)| tool_output(&messages[mi].blocks[bi]))
+        .map(|output| output.chars().count())
+        .max()
+        .unwrap_or(MIN_TRIMMED_TOOL_RESULT_CHARS);
+    let (mut lo, mut hi) = (
+        MIN_TRIMMED_TOOL_RESULT_CHARS,
+        longest.max(MIN_TRIMMED_TOOL_RESULT_CHARS),
+    );
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if saving_at(messages, set, mid) >= tokens_to_save {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+fn tool_output(block: &ContentBlock) -> Option<&str> {
+    match block {
+        ContentBlock::ToolResult { output, .. } => Some(output),
+        _ => None,
+    }
+}
+
+fn saving_at(messages: &[ConversationMessage], set: &[(usize, usize)], cap: usize) -> usize {
+    set.iter()
+        .filter_map(|&(mi, bi)| match &messages[mi].blocks[bi] {
+            ContentBlock::ToolResult {
+                tool_name, output, ..
+            } => trim_tool_output(tool_name, output, cap)
+                .map(|(trimmed, _)| output.len() / 4 - trimmed.len() / 4),
+            _ => None,
+        })
+        .sum()
+}
+
+fn apply_cap(
+    messages: &mut [ConversationMessage],
+    set: &[(usize, usize)],
+    cap: usize,
+) -> ToolResultTrim {
+    let mut trim = ToolResultTrim::default();
+    for &(mi, bi) in set {
+        let ContentBlock::ToolResult {
+            tool_name, output, ..
+        } = &mut messages[mi].blocks[bi]
+        else {
+            continue;
+        };
+        let Some((trimmed, elided)) = trim_tool_output(tool_name, output, cap) else {
+            continue;
+        };
+        trim.results_trimmed += 1;
+        trim.bytes_elided += elided;
+        trim.tokens_saved += output.len() / 4 - trimmed.len() / 4;
+        trim.first_message = Some(trim.first_message.map_or(mi, |m| m.min(mi)));
+        *output = trimmed;
+    }
+    trim
+}
+
+/// `output` cut to at most `cap` characters of head and tail around an
+/// elision marker, and the bytes this cut removed; `None` when that would
+/// not make it shorter. A result trimmed before is cut around its old
+/// marker, and the new marker counts both cuts.
+fn trim_tool_output(tool_name: &str, output: &str, cap: usize) -> Option<(String, usize)> {
+    let half = cap / 2;
+    let (head, tail, before_bytes, prior_kb) = match split_elided(output) {
+        Some((head_src, prior_kb, tail_src)) => (
+            char_prefix(head_src, half),
+            char_suffix(tail_src, half),
+            head_src.len() + tail_src.len(),
+            prior_kb,
+        ),
+        None => {
+            let (head, tail) = head_tail_parts(output, cap)?;
+            (head, tail, output.len(), 0)
+        }
+    };
+    let elided = before_bytes - head.len() - tail.len();
+    if elided == 0 {
+        return None;
+    }
+    let total_kb = prior_kb + elided.div_ceil(1024);
+    let hint = if tool_name == "read_file" {
+        "re-read the part you need with read_file offset/limit (line numbers)"
+    } else {
+        "re-run it narrower if you need the middle"
+    };
+    let trimmed =
+        format!("{head}{ELISION_OPEN}{total_kb}{ELISION_PHRASE}; {hint}{ELISION_CLOSE}{tail}");
+    (trimmed.len() < output.len()).then_some((trimmed, elided))
+}
+
+/// A trimmed result's head, the KB its marker says were elided, and its
+/// tail; `None` for an untrimmed one.
+fn split_elided(output: &str) -> Option<(&str, usize, &str)> {
+    let phrase = output.find(ELISION_PHRASE)?;
+    let open = output[..phrase].rfind(ELISION_OPEN)?;
+    let kb = output[open + ELISION_OPEN.len()..phrase].parse().ok()?;
+    let close = phrase + output[phrase..].find(ELISION_CLOSE)?;
+    Some((&output[..open], kb, &output[close + ELISION_CLOSE.len()..]))
 }
 
 /// The readable part of a bash tool result (`BashCommandOutput` JSON) for
@@ -1102,5 +1343,148 @@ mod tests {
         ]);
         assert_eq!(pending.len(), 1);
         assert!(pending[0].contains("Next: update tests"));
+    }
+
+    fn result_message(id: &str, tool: &str, output: String) -> ConversationMessage {
+        ConversationMessage::tool_result(id, tool, output, false)
+    }
+
+    /// A tool output whose head and tail name it, so a test can tell which
+    /// survived a cut.
+    fn tagged_output(tag: &str, bytes: usize) -> String {
+        let head = format!("HEAD-{tag} ");
+        let tail = format!(" TAIL-{tag}");
+        format!(
+            "{head}{}{tail}",
+            "x".repeat(bytes - head.len() - tail.len())
+        )
+    }
+
+    fn output_of(message: &ConversationMessage) -> &str {
+        match &message.blocks[0] {
+            ContentBlock::ToolResult { output, .. } => output,
+            other => panic!("not a tool result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trims_large_results_to_a_common_cap_and_leaves_small_ones() {
+        let mut messages = vec![
+            result_message("a", "read_file", tagged_output("a", 60_000)),
+            result_message("b", "read_file", tagged_output("b", 40_000)),
+            result_message("c", "read_file", tagged_output("c", 1_500)),
+        ];
+        let small = output_of(&messages[2]).to_string();
+        let trim = super::trim_tool_results(&mut messages, 15_000, 0);
+
+        assert!(trim.tokens_saved >= 15_000, "{trim:?}");
+        assert_eq!(
+            output_of(&messages[2]),
+            small,
+            "a small result must stay whole"
+        );
+        let (a, b) = (output_of(&messages[0]), output_of(&messages[1]));
+        for (out, tag) in [(a, "a"), (b, "b")] {
+            assert!(out.starts_with(&format!("HEAD-{tag} ")), "head kept");
+            assert!(out.ends_with(&format!(" TAIL-{tag}")), "tail kept");
+            assert!(out.contains("KB of this tool result elided to fit the context window"));
+            assert!(
+                out.contains("read_file offset/limit"),
+                "read_file hint: {out:.80}"
+            );
+        }
+        // One cap for every cut result: the same head and tail lengths, so
+        // the lengths differ only by the marker's KB figure.
+        assert!(a.len().abs_diff(b.len()) < 8, "{} vs {}", a.len(), b.len());
+        assert_eq!(trim.results_trimmed, 2);
+        assert_eq!(trim.first_message, Some(0));
+    }
+
+    #[test]
+    fn trims_results_the_server_has_not_seen_before_sent_ones() {
+        let mut messages = vec![
+            result_message("old", "read_file", tagged_output("old", 50_000)),
+            result_message("new1", "read_file", tagged_output("new1", 50_000)),
+            result_message("new2", "read_file", tagged_output("new2", 50_000)),
+        ];
+        let old = output_of(&messages[0]).to_string();
+        // Enough to save from the two unsent results alone.
+        let trim = super::trim_tool_results(&mut messages, 10_000, 1);
+        assert_eq!(
+            output_of(&messages[0]),
+            old,
+            "the sent result must not be cut"
+        );
+        assert_eq!(trim.first_message, Some(1));
+        assert!(trim.tokens_saved >= 10_000);
+
+        // More than the unsent ones can give: every result is capped alike.
+        let mut messages = vec![
+            result_message("old", "read_file", tagged_output("old", 50_000)),
+            result_message("new", "read_file", tagged_output("new", 50_000)),
+        ];
+        let trim = super::trim_tool_results(&mut messages, 18_000, 1);
+        assert_eq!(trim.results_trimmed, 2);
+        assert_eq!(trim.first_message, Some(0));
+        assert!(trim.tokens_saved >= 18_000);
+    }
+
+    #[test]
+    fn trimming_again_cuts_around_the_old_marker_and_counts_both_cuts() {
+        let mut messages = vec![result_message("a", "bash", tagged_output("a", 64_000))];
+        super::trim_tool_results(&mut messages, 6_000, 0);
+        let once = output_of(&messages[0]).to_string();
+        super::trim_tool_results(&mut messages, 6_000, 0);
+        let twice = output_of(&messages[0]);
+        assert!(twice.len() < once.len());
+        assert_eq!(twice.matches("elided to fit the context window").count(), 1);
+        assert!(twice.starts_with("HEAD-a ") && twice.ends_with(" TAIL-a"));
+        assert!(twice.contains("re-run it narrower"), "non-read_file hint");
+        let kb: usize = twice
+            .split("[… ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .expect("marker KB");
+        assert!(kb >= 47, "the marker must count both cuts, said {kb} KB");
+    }
+
+    #[test]
+    fn trimming_stops_at_the_floor_when_it_cannot_save_enough() {
+        let mut messages = vec![
+            result_message("a", "read_file", tagged_output("a", 10_000)),
+            result_message("b", "read_file", tagged_output("b", 10_000)),
+        ];
+        let trim = super::trim_tool_results(&mut messages, 1_000_000, 0);
+        assert_eq!(trim.results_trimmed, 2);
+        assert!(trim.tokens_saved < 1_000_000);
+        for message in &messages {
+            let out = output_of(message);
+            let kept = out.chars().count() - out.split("\n\n").nth(1).unwrap().chars().count();
+            assert!(
+                kept >= super::MIN_TRIMMED_TOOL_RESULT_CHARS - 8,
+                "kept {kept}"
+            );
+        }
+    }
+
+    /// A later compaction stubs a trimmed result exactly as it stubs the
+    /// full one, so a history rebuilt from cherryd's untrimmed log
+    /// summarizes the same as the live one did.
+    #[test]
+    fn trimmed_result_compacts_to_the_same_stub() {
+        let full = format!("{}{}", "a".repeat(30_000), "z".repeat(30_000));
+        let mut messages = vec![result_message("a", "read_file", full.clone())];
+        super::trim_tool_results(&mut messages, 12_000, 0);
+        assert_ne!(output_of(&messages[0]), full);
+        let stub = |output: &str| {
+            super::summarize_block(&ContentBlock::ToolResult {
+                tool_use_id: "a".into(),
+                tool_name: "read_file".into(),
+                output: output.to_string(),
+                is_error: false,
+            })
+        };
+        assert_eq!(stub(output_of(&messages[0])), stub(&full));
     }
 }
