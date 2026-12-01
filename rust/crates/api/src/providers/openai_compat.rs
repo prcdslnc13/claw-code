@@ -959,8 +959,22 @@ pub fn build_chat_completion_request(
     } else {
         request.model.as_str()
     };
+    // Tool messages translated from a mixed-content message (text and
+    // tool_result blocks in one input message): the sanitizer leaves them be.
+    let mut mixed_content_tools = std::collections::HashSet::new();
     for message in &request.messages {
-        messages.extend(translate_message(message, wire_model));
+        let translated = translate_message(message, wire_model);
+        let has_role = |role: &str| translated.iter().any(|m| m["role"] == role);
+        if has_role("user") && has_role("tool") {
+            mixed_content_tools.extend(
+                translated
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m["role"] == "tool")
+                    .map(|(k, _)| messages.len() + k),
+            );
+        }
+        messages.extend(translated);
     }
     // Sanitize: drop any `role:"tool"` message that does not have a valid
     // paired `role:"assistant"` with a `tool_calls` entry carrying the same
@@ -969,7 +983,7 @@ pub fn build_chat_completion_request(
     // messages regardless of how they were produced (compaction, session
     // editing, resume, etc.). We drop rather than error so the request can
     // still proceed with the remaining history intact.
-    messages = sanitize_tool_message_pairing(messages);
+    messages = sanitize_tool_message_pairing(messages, &mixed_content_tools);
 
     // gpt-5* requires `max_completion_tokens`; older OpenAI models accept both.
     // We send the correct field based on the wire model name so gpt-5.x requests
@@ -1168,55 +1182,64 @@ pub fn translate_message(message: &InputMessage, model: &str) -> Vec<Value> {
 /// producer path, but resume, session editing, or future compaction variants
 /// could still create orphaned tool messages.
 ///
-/// Algorithm: scan left-to-right. For each `role:"tool"` message, check the
-/// immediately preceding non-tool message. If it's `role:"assistant"` with a
-/// `tool_calls` array containing an entry whose `id` matches the tool
-/// message's `tool_call_id`, the pair is valid and both are kept. Otherwise
-/// the tool message is dropped.
-/// Remove `role:"tool"` messages from `messages` that have no valid paired
-/// `role:"assistant"` message with a matching `tool_calls[].id` immediately
-/// preceding them. Public for benchmarking purposes.
-pub fn sanitize_tool_message_pairing(messages: Vec<Value>) -> Vec<Value> {
+/// Algorithm: for each `role:"tool"` message, find the nearest preceding
+/// non-tool message. The tool message is kept when that is an assistant
+/// whose `tool_calls` carries its `tool_call_id` and no tool message in
+/// between already answered it; otherwise it is dropped. The tool messages
+/// at the indices in `keep` are left untouched. Public for benchmarking
+/// purposes.
+///
+/// Why: a mixed-content input message (text and tool_result blocks in one
+/// message) translates into `user` + `tool` messages, and those tool
+/// messages pass through even with no assistant before them
+/// (`request_translation_uses_openai_compatible_shape`,
+/// `sanitize_keeps_mixed_content_tool_results`). That is the only case
+/// that may: the request builder knows which messages it produced and
+/// passes their indices here. Every other tool message is checked, because
+/// on the wire a tool message left behind a compaction summary (a `user`
+/// message after the `system` prompt) looks like the same shape, was let
+/// through, and drew a 400 on every later request (F42-118).
+pub fn sanitize_tool_message_pairing(
+    messages: Vec<Value>,
+    keep: &std::collections::HashSet<usize>,
+) -> Vec<Value> {
     // Collect indices of tool messages that are orphaned.
     let mut drop_indices = std::collections::HashSet::new();
     for (i, msg) in messages.iter().enumerate() {
-        if msg.get("role").and_then(|v| v.as_str()) != Some("tool") {
+        if msg.get("role").and_then(|v| v.as_str()) != Some("tool") || keep.contains(&i) {
             continue;
         }
         let tool_call_id = msg
             .get("tool_call_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        // Find the nearest preceding non-tool message.
-        let preceding = messages[..i]
-            .iter()
-            .rev()
-            .find(|m| m.get("role").and_then(|v| v.as_str()) != Some("tool"));
-        // A tool message is considered paired when:
-        // (a) the nearest preceding non-tool message is an assistant message
-        //     whose `tool_calls` array contains an entry with the matching id, OR
-        // (b) there's no clear preceding context (e.g. the message comes right
-        //     after a user turn — this can happen with translated mixed-content
-        //     user messages). In case (b) we allow the message through rather
-        //     than silently dropping potentially valid history.
-        let preceding_role = preceding
-            .and_then(|m| m.get("role"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        // Only apply sanitization when the preceding message is an assistant
-        // turn (the invariant is: assistant-with-tool_calls must precede tool).
-        // If the preceding is something else (user, system) don't drop — it
-        // may be a valid translation artifact or a path we don't understand.
-        if preceding_role != "assistant" {
-            continue;
+        let mut answered = std::collections::HashSet::new();
+        let mut paired = false;
+        for prior in messages[..i].iter().rev() {
+            match prior.get("role").and_then(|v| v.as_str()) {
+                Some("tool") => {
+                    answered.insert(
+                        prior
+                            .get("tool_call_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                    );
+                }
+                Some("assistant") => {
+                    paired = !answered.contains(tool_call_id)
+                        && prior
+                            .get("tool_calls")
+                            .and_then(|tc| tc.as_array())
+                            .is_some_and(|tool_calls| {
+                                tool_calls.iter().any(|tc| {
+                                    tc.get("id").and_then(|v| v.as_str()) == Some(tool_call_id)
+                                })
+                            });
+                    break;
+                }
+                _ => break,
+            }
         }
-        let paired = preceding
-            .and_then(|m| m.get("tool_calls").and_then(|tc| tc.as_array()))
-            .is_some_and(|tool_calls| {
-                tool_calls
-                    .iter()
-                    .any(|tc| tc.get("id").and_then(|v| v.as_str()) == Some(tool_call_id))
-            });
         if !paired {
             drop_indices.insert(i);
         }
@@ -1655,6 +1678,7 @@ mod tests {
         ToolChoice, ToolDefinition, ToolResultContentBlock,
     };
     use serde_json::{json, Value};
+    use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
 
     #[test]
@@ -2456,7 +2480,7 @@ mod tests {
             json!({"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]}),
             json!({"role": "tool", "tool_call_id": "call_1", "content": "result"}),
         ];
-        let out = sanitize_tool_message_pairing(valid);
+        let out = sanitize_tool_message_pairing(valid, &HashSet::new());
         assert_eq!(out.len(), 2, "valid pair must be preserved");
 
         // Orphaned tool message: no preceding assistant tool_calls
@@ -2464,7 +2488,7 @@ mod tests {
             json!({"role": "assistant", "content": "hi"}),
             json!({"role": "tool", "tool_call_id": "call_2", "content": "orphaned"}),
         ];
-        let out = sanitize_tool_message_pairing(orphaned);
+        let out = sanitize_tool_message_pairing(orphaned, &HashSet::new());
         assert_eq!(out.len(), 1, "orphaned tool message must be dropped");
         assert_eq!(out[0]["role"], json!("assistant"));
 
@@ -2473,7 +2497,7 @@ mod tests {
             json!({"role": "assistant", "content": null, "tool_calls": [{"id": "call_3", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}),
             json!({"role": "tool", "tool_call_id": "call_WRONG", "content": "bad"}),
         ];
-        let out = sanitize_tool_message_pairing(mismatched);
+        let out = sanitize_tool_message_pairing(mismatched, &HashSet::new());
         assert_eq!(out.len(), 1, "tool message with wrong id must be dropped");
 
         // Two tool results both valid (same preceding assistant)
@@ -2485,8 +2509,96 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "call_a", "content": "ra"}),
             json!({"role": "tool", "tool_call_id": "call_b", "content": "rb"}),
         ];
-        let out = sanitize_tool_message_pairing(two_results);
+        let out = sanitize_tool_message_pairing(two_results, &HashSet::new());
         assert_eq!(out.len(), 3, "both valid tool results must be preserved");
+    }
+
+    /// F42-118: after compaction the history opens with the summary, which
+    /// the wire carries as a `user` message after the `system` prompt. A tool
+    /// message left behind it has no assistant to answer and must go; it
+    /// used to pass because its nearest non-tool neighbour was not an
+    /// assistant.
+    #[test]
+    fn sanitize_drops_tool_message_orphaned_behind_a_compaction_summary() {
+        use super::sanitize_tool_message_pairing;
+
+        let after_compaction = vec![
+            json!({"role": "system", "content": "system prompt"}),
+            json!({"role": "user", "content": "This session is being continued..."}),
+            json!({"role": "tool", "tool_call_id": "call_gone", "content": "orphan"}),
+            json!({"role": "user", "content": "next question"}),
+        ];
+        let out = sanitize_tool_message_pairing(after_compaction, &HashSet::new());
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|m| m["role"] != json!("tool")));
+
+        let tool_first = vec![json!({"role": "tool", "tool_call_id": "c", "content": "x"})];
+        assert!(sanitize_tool_message_pairing(tool_first, &HashSet::new()).is_empty());
+
+        let answered_twice = vec![
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "first"}),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "duplicate"}),
+        ];
+        let out = sanitize_tool_message_pairing(answered_twice, &HashSet::new());
+        assert_eq!(
+            out.len(),
+            2,
+            "a second answer to the same call must be dropped"
+        );
+        assert_eq!(out[1]["content"], json!("first"));
+    }
+
+    /// The case the old `preceding_role != "assistant"` skip protected: a
+    /// message holding text and tool results translates into a `user`
+    /// message plus `tool` messages, which pass through whatever precedes
+    /// them. A lone tool message in the same position (left behind a
+    /// compaction summary) is dropped.
+    #[test]
+    fn sanitize_keeps_mixed_content_tool_results() {
+        let tool_result = |id: &str| InputContentBlock::ToolResult {
+            tool_use_id: id.to_string(),
+            content: vec![ToolResultContentBlock::Text {
+                text: "found it".to_string(),
+            }],
+            is_error: false,
+        };
+        let request = MessageRequest {
+            model: "gpt-4o".to_string(),
+            max_tokens: 64,
+            messages: vec![
+                InputMessage {
+                    role: "user".to_string(),
+                    content: vec![
+                        InputContentBlock::Text {
+                            text: "here is the result".to_string(),
+                        },
+                        tool_result("call_mixed"),
+                    ],
+                },
+                InputMessage {
+                    role: "user".to_string(),
+                    content: vec![InputContentBlock::Text {
+                        text: "summary of earlier work".to_string(),
+                    }],
+                },
+                InputMessage {
+                    role: "user".to_string(),
+                    content: vec![tool_result("call_orphan")],
+                },
+            ],
+            system: Some("be helpful".to_string()),
+            ..Default::default()
+        };
+        let payload = build_chat_completion_request(&request, OpenAiCompatConfig::openai());
+        let ids: Vec<_> = payload["messages"]
+            .as_array()
+            .expect("messages array")
+            .iter()
+            .filter(|m| m["role"] == json!("tool"))
+            .map(|m| m["tool_call_id"].clone())
+            .collect();
+        assert_eq!(ids, vec![json!("call_mixed")]);
     }
 
     #[test]
