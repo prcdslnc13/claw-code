@@ -2767,13 +2767,27 @@ struct SearchHit {
 }
 
 fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
+    execute_web_fetch_with(input, &web_guard::FetchPolicy::from_env())
+}
+
+// Why: the URL comes from the model and any page can redirect, so every
+// destination goes through the SSRF guard and the body is read under a
+// cap; see the module docs in web_guard.rs. Tests: web_guard::tests.
+fn execute_web_fetch_with(
+    input: &WebFetchInput,
+    policy: &web_guard::FetchPolicy,
+) -> Result<WebFetchOutput, String> {
     let started = Instant::now();
-    let client = build_http_client()?;
     let request_url = normalize_fetch_url(&input.url)?;
-    let response = client
-        .get(request_url.clone())
-        .send()
+    let guard = web_guard::FetchGuard::new(policy.clone());
+    guard
+        .check_url(&request_url)
         .map_err(|error| error.to_string())?;
+    let client = web_guard::build_guarded_client(&guard)?;
+    let response = client
+        .get(request_url)
+        .send()
+        .map_err(|error| web_guard::describe_send_error(&error))?;
 
     let status = response.status();
     let final_url = response.url().to_string();
@@ -2785,10 +2799,18 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let body = response.text().map_err(|error| error.to_string())?;
-    let bytes = body.len();
+    let (raw, truncated) = web_guard::read_capped(response, policy.max_body_bytes)?;
+    let bytes = raw.len();
+    let body = String::from_utf8_lossy(&raw).into_owned();
+    drop(raw);
     let normalized = normalize_fetched_content(&body, &content_type);
-    let result = summarize_web_fetch(&final_url, &input.prompt, &normalized, &body, &content_type);
+    let mut result =
+        summarize_web_fetch(&final_url, &input.prompt, &normalized, &body, &content_type);
+    if truncated {
+        result.push_str(&format!(
+            "\n[body truncated: stopped reading after {bytes} bytes]"
+        ));
+    }
 
     Ok(WebFetchOutput {
         bytes,
@@ -2810,7 +2832,8 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String>
         .map_err(|error| error.to_string())?;
 
     let final_url = response.url().clone();
-    let html = response.text().map_err(|error| error.to_string())?;
+    let (raw, _) = web_guard::read_capped(response, web_guard::MAX_FETCH_BODY_BYTES)?;
+    let html = String::from_utf8_lossy(&raw).into_owned();
     let mut hits = extract_search_hits(&html);
 
     if hits.is_empty() && final_url.host_str().is_some() {
@@ -2854,6 +2877,11 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String>
     })
 }
 
+// WebSearch's client. Only WebFetch goes through the SSRF guard.
+// Why: WebSearch's destination is DuckDuckGo or the operator's
+// CLAWD_WEB_SEARCH_BASE_URL (which may be a LAN search server), never a
+// URL the model picked; it returns links without fetching them. Its body
+// is still read under web_guard::MAX_FETCH_BODY_BYTES.
 fn build_http_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(20))
@@ -2863,19 +2891,26 @@ fn build_http_client() -> Result<Client, String> {
         .map_err(|error| error.to_string())
 }
 
-fn normalize_fetch_url(url: &str) -> Result<String, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|error| error.to_string())?;
+/// Parse WebFetch's URL and upgrade `http` to `https`, except for hosts
+/// spelled as loopback. The upgrade is not a security boundary (redirects
+/// are never upgraded); the SSRF guard in web_guard.rs is.
+fn normalize_fetch_url(url: &str) -> Result<reqwest::Url, String> {
+    let mut parsed = reqwest::Url::parse(url).map_err(|error| error.to_string())?;
     if parsed.scheme() == "http" {
-        let host = parsed.host_str().unwrap_or_default();
-        if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-            let mut upgraded = parsed;
-            upgraded
+        // Match on the parsed host: host_str() of an IPv6 literal is "[::1]".
+        let loopback = match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if !loopback {
+            parsed
                 .set_scheme("https")
                 .map_err(|()| String::from("failed to upgrade URL to https"))?;
-            return Ok(upgraded.to_string());
         }
     }
-    Ok(parsed.to_string())
+    Ok(parsed)
 }
 
 fn build_search_url(query: &str) -> Result<reqwest::Url, String> {
@@ -6159,6 +6194,7 @@ fn parse_skill_description(contents: &str) -> Option<String> {
 
 pub mod lane_completion;
 pub mod pdf_extract;
+mod web_guard;
 
 #[cfg(test)]
 mod tests {
@@ -6997,6 +7033,18 @@ mod tests {
         );
     }
 
+    /// WebFetch against `TestServer`, which listens on loopback, so it runs
+    /// with the loopback opt-in the default policy lacks.
+    fn local_web_fetch(input: &serde_json::Value) -> Result<String, String> {
+        let input: super::WebFetchInput =
+            serde_json::from_value(input.clone()).map_err(|error| error.to_string())?;
+        let policy = super::web_guard::FetchPolicy {
+            allow_loopback: true,
+            ..super::web_guard::FetchPolicy::from_env()
+        };
+        super::execute_web_fetch_with(&input, &policy).and_then(super::to_pretty_json)
+    }
+
     #[test]
     fn web_fetch_returns_prompt_aware_summary() {
         let server = TestServer::spawn(Arc::new(|request_line: &str| {
@@ -7008,13 +7056,10 @@ mod tests {
             )
         }));
 
-        let result = execute_tool(
-            "WebFetch",
-            &json!({
-                "url": format!("http://{}/page", server.addr()),
-                "prompt": "Summarize this page"
-            }),
-        )
+        let result = local_web_fetch(&json!({
+            "url": format!("http://{}/page", server.addr()),
+            "prompt": "Summarize this page"
+        }))
         .expect("WebFetch should succeed");
 
         let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
@@ -7024,13 +7069,10 @@ mod tests {
         assert!(summary.contains("Test Page"));
         assert!(summary.contains("Hello world from local server"));
 
-        let titled = execute_tool(
-            "WebFetch",
-            &json!({
-                "url": format!("http://{}/page", server.addr()),
-                "prompt": "What is the page title?"
-            }),
-        )
+        let titled = local_web_fetch(&json!({
+            "url": format!("http://{}/page", server.addr()),
+            "prompt": "What is the page title?"
+        }))
         .expect("WebFetch title query should succeed");
         let titled_output: serde_json::Value = serde_json::from_str(&titled).expect("valid json");
         let titled_summary = titled_output["result"].as_str().expect("result string");
@@ -7044,13 +7086,10 @@ mod tests {
             HttpResponse::text(200, "OK", "plain text response")
         }));
 
-        let result = execute_tool(
-            "WebFetch",
-            &json!({
-                "url": format!("http://{}/plain", server.addr()),
-                "prompt": "Show me the content"
-            }),
-        )
+        let result = local_web_fetch(&json!({
+            "url": format!("http://{}/plain", server.addr()),
+            "prompt": "Show me the content"
+        }))
         .expect("WebFetch should succeed for text content");
 
         let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
