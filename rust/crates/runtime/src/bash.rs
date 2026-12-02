@@ -1,9 +1,12 @@
 use std::env;
 use std::io;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
 use tokio::runtime::Builder;
 use tokio::time::timeout;
@@ -195,18 +198,78 @@ fn passthrough_env() -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
     )
 }
 
+thread_local! {
+    /// The cancel flag [`with_bash_cancel`] installed for this thread.
+    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `flag` as the cancel flag of every [`execute_bash`] call it
+/// makes on this thread: once the flag reads true, a running command's
+/// whole process group is killed and the call returns at once with
+/// `interrupted: true` and `returnCodeInterpretation: "cancelled"`; a
+/// command not yet started does not start.
+///
+/// Why: a thread-local, not a parameter. Hosts reach bash through
+/// `tools::GlobalToolRegistry::execute(name, input)`, whose signature
+/// carries no per-call context and is shared by every tool, so a host
+/// (cherryd's `ClawToolExecutor`) wraps that call instead. `execute_bash`
+/// runs entirely on the calling thread (its own current-thread runtime),
+/// so the flag it reads is the one installed here.
+pub fn with_bash_cancel<R>(flag: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            CANCEL.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+    let _restore = Restore(CANCEL.with(|c| c.borrow_mut().replace(flag)));
+    f()
+}
+
+fn current_cancel() -> Option<Arc<AtomicBool>> {
+    CANCEL.with(|c| c.borrow().clone())
+}
+
 /// Executes a shell command with the requested sandbox settings.
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
     let sandbox_status = sandbox_status_for_input(&input, &cwd);
+    let cancel = current_cancel();
+
+    if cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Ok(stopped_output(
+            &input,
+            sandbox_status,
+            Stopped::CancelledBeforeStart,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
 
     if input.run_in_background.unwrap_or(false) {
         let mut child = prepare_command(&input.command, &cwd, &sandbox_status, false);
-        let child = child
+        let mut child = child
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        let pid = child.id();
+        // Why: a `std::process::Child` that is dropped is never waited on,
+        // so every background command became a zombie of the host once it
+        // exited (three `<defunct>` children of cherryd seen on
+        // 2026-12-01). A detached thread owns the child and reaps it
+        // whenever it exits; a tokio task would die with this call's
+        // runtime. The command is meant to outlive the call, so it is not
+        // killed. If the thread cannot start, the command still runs and
+        // only the reap is lost. Tested by
+        // `kill_tests::background_command_is_reaped_when_it_exits`.
+        let _ = std::thread::Builder::new()
+            .name(format!("bash-bg-reaper-{pid}"))
+            .spawn(move || {
+                let _ = child.wait();
+            });
 
         return Ok(BashCommandOutput {
             stdout: String::new(),
@@ -214,7 +277,7 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
             raw_output_path: None,
             interrupted: false,
             is_image: None,
-            background_task_id: Some(child.id().to_string()),
+            background_task_id: Some(pid.to_string()),
             backgrounded_by_user: Some(false),
             assistant_auto_backgrounded: Some(false),
             dangerously_disable_sandbox: input.dangerously_disable_sandbox,
@@ -228,7 +291,7 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     }
 
     let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(execute_bash_async(input, sandbox_status, cwd))
+    runtime.block_on(execute_bash_async(input, sandbox_status, cwd, cancel))
 }
 
 /// Detect git push to main and emit ship provenance event
@@ -293,48 +356,159 @@ fn get_git_actor() -> Option<String> {
     Some(name)
 }
 
+/// Why a foreground command ended early.
+#[derive(Clone, Copy)]
+enum Stopped {
+    Timeout(u64),
+    Cancelled,
+    CancelledBeforeStart,
+}
+
+/// How often a running command checks its cancel flag. The flag is a plain
+/// `AtomicBool` the host sets from another thread, so it is polled.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+/// After the process group is killed, how long to wait for the output
+/// pipes to close. A descendant that left the group (`setsid`, a daemon)
+/// can hold them open forever; its output is dropped, not waited for.
+const DRAIN_AFTER_KILL: Duration = Duration::from_millis(500);
+
+/// Kills a foreground command's process group (SIGKILL) when dropped,
+/// unless disarmed after the command finished on its own.
+///
+/// Why: the command runs as `sh -lc`, which forks every pipeline stage and
+/// `&` job; killing only the shell's pid left `sleep`, `tail -f` or a
+/// build running forever after a timeout. Each command is spawned as the
+/// leader of its own process group (`process_group(0)`), so one `killpg`
+/// reaches every descendant that did not start its own session. The kill
+/// is sent before the leader is reaped, so the group id cannot have been
+/// reused. A command that finishes normally is left alone, together with
+/// anything it deliberately left running (`server > log 2>&1 &`); the
+/// guard also covers this future being dropped mid-command. In its own
+/// group the command no longer gets a terminal's Ctrl-C directly; hosts
+/// stop it through [`with_bash_cancel`] instead. Tested by
+/// `kill_tests::*`.
+struct GroupKiller {
+    pgid: Option<u32>,
+}
+
+impl GroupKiller {
+    fn kill(&mut self) {
+        let pgid = self.pgid.take();
+        #[cfg(unix)]
+        if let Some(pgid) = pgid
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        #[cfg(not(unix))]
+        let _ = pgid;
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for GroupKiller {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+async fn read_all<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut buf).await;
+    }
+    buf
+}
+
+async fn wait_cancelled(cancel: Option<&AtomicBool>) {
+    match cancel {
+        Some(flag) => {
+            while !flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(CANCEL_POLL).await;
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_timeout(timeout_ms: Option<u64>) -> u64 {
+    match timeout_ms {
+        Some(ms) => {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            ms
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn execute_bash_async(
     input: BashCommandInput,
     sandbox_status: SandboxStatus,
     cwd: std::path::PathBuf,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> io::Result<BashCommandOutput> {
     // Detect and emit ship provenance for git push operations
     detect_and_emit_ship_prepared(&input.command);
 
     let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true);
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
 
-    let output_result = if let Some(timeout_ms) = input.timeout {
-        match timeout(Duration::from_millis(timeout_ms), command.output()).await {
-            Ok(result) => (result?, false),
-            Err(_) => {
-                return Ok(BashCommandOutput {
-                    stdout: String::new(),
-                    stderr: format!("Command exceeded timeout of {timeout_ms} ms"),
-                    raw_output_path: None,
-                    interrupted: true,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: input.dangerously_disable_sandbox,
-                    return_code_interpretation: Some(String::from("timeout")),
-                    no_output_expected: Some(true),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: Some(sandbox_status),
-                });
-            }
-        }
-    } else {
-        (command.output().await?, false)
+    let mut child = command.spawn()?;
+    let mut group = GroupKiller { pgid: child.id() };
+    let mut stdout_task = tokio::spawn(read_all(child.stdout.take()));
+    let mut stderr_task = tokio::spawn(read_all(child.stderr.take()));
+
+    let finished = tokio::select! {
+        done = async {
+            let status = child.wait().await;
+            let stdout = (&mut stdout_task).await.unwrap_or_default();
+            let stderr = (&mut stderr_task).await.unwrap_or_default();
+            (status, stdout, stderr)
+        } => Ok(done),
+        ms = wait_timeout(input.timeout) => Err(Stopped::Timeout(ms)),
+        () = wait_cancelled(cancel.as_deref()) => Err(Stopped::Cancelled),
     };
 
-    let (output, interrupted) = output_result;
-    let stdout = truncate_output(&String::from_utf8_lossy(&output.stdout));
-    let stderr = truncate_output(&String::from_utf8_lossy(&output.stderr));
+    let (status, stdout, stderr) = match finished {
+        Ok((status, stdout, stderr)) => {
+            group.disarm();
+            (status?, stdout, stderr)
+        }
+        Err(why) => {
+            group.kill();
+            // Reap the shell now (SIGKILL makes this immediate) so it never
+            // lingers as a zombie of the host; `start_kill` covers platforms
+            // without process groups.
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let stdout = match timeout(DRAIN_AFTER_KILL, &mut stdout_task).await {
+                Ok(Ok(bytes)) => bytes,
+                _ => Vec::new(),
+            };
+            let stderr = match timeout(DRAIN_AFTER_KILL, &mut stderr_task).await {
+                Ok(Ok(bytes)) => bytes,
+                _ => Vec::new(),
+            };
+            stdout_task.abort();
+            stderr_task.abort();
+            return Ok(stopped_output(&input, sandbox_status, why, stdout, stderr));
+        }
+    };
+
+    let stdout = truncate_output(&String::from_utf8_lossy(&stdout));
+    let stderr = truncate_output(&String::from_utf8_lossy(&stderr));
     let no_output_expected = Some(stdout.trim().is_empty() && stderr.trim().is_empty());
-    let return_code_interpretation = output.status.code().and_then(|code| {
+    let return_code_interpretation = status.code().and_then(|code| {
         if code == 0 {
             None
         } else {
@@ -346,7 +520,7 @@ async fn execute_bash_async(
         stdout,
         stderr,
         raw_output_path: None,
-        interrupted,
+        interrupted: false,
         is_image: None,
         background_task_id: None,
         backgrounded_by_user: None,
@@ -359,6 +533,54 @@ async fn execute_bash_async(
         persisted_output_size: None,
         sandbox_status: Some(sandbox_status),
     })
+}
+
+/// The result of a command that was timed out or cancelled: whatever it
+/// printed before it was killed, then a line saying why.
+fn stopped_output(
+    input: &BashCommandInput,
+    sandbox_status: SandboxStatus,
+    why: Stopped,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+) -> BashCommandOutput {
+    let (note, interpretation) = match why {
+        Stopped::Timeout(ms) => (
+            format!("Command exceeded timeout of {ms} ms and was killed"),
+            "timeout",
+        ),
+        Stopped::Cancelled => (
+            String::from("Command cancelled (turn stopped) and was killed"),
+            "cancelled",
+        ),
+        Stopped::CancelledBeforeStart => (
+            String::from("Command not run: the turn was cancelled"),
+            "cancelled",
+        ),
+    };
+    let stdout = truncate_output(&String::from_utf8_lossy(&stdout));
+    let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
+    if !stderr.is_empty() && !stderr.ends_with('\n') {
+        stderr.push('\n');
+    }
+    stderr.push_str(&note);
+    BashCommandOutput {
+        no_output_expected: Some(stdout.trim().is_empty()),
+        stdout,
+        stderr: truncate_output(&stderr),
+        raw_output_path: None,
+        interrupted: true,
+        is_image: None,
+        background_task_id: None,
+        backgrounded_by_user: None,
+        assistant_auto_backgrounded: None,
+        dangerously_disable_sandbox: input.dangerously_disable_sandbox,
+        return_code_interpretation: Some(String::from(interpretation)),
+        structured_content: None,
+        persisted_output_path: None,
+        persisted_output_size: None,
+        sandbox_status: Some(sandbox_status),
+    }
 }
 
 fn sandbox_status_for_input(input: &BashCommandInput, cwd: &std::path::Path) -> SandboxStatus {
@@ -647,6 +869,185 @@ mod tests {
         let back: BashCommandOutput = serde_json::from_str(&json).unwrap();
         assert_eq!(back.stdout, "x");
         assert_eq!(back.sandbox_status, None);
+    }
+}
+
+/// A timed-out, cancelled or backgrounded command must leave nothing
+/// behind: no live descendant and no zombie. Each test starts `sleep 300`
+/// under a shell that records its own pid and the sleep's, then checks
+/// those pids (never a `pgrep -f` pattern, which can match the test
+/// runner's own command line).
+#[cfg(all(test, unix))]
+mod kill_tests {
+    use super::{execute_bash, with_bash_cancel, BashCommandInput};
+    use rustix::process::{kill_process, test_kill_process, test_kill_process_group, Pid, Signal};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn input(command: String, timeout: Option<u64>, background: bool) -> BashCommandInput {
+        BashCommandInput {
+            command,
+            timeout,
+            description: None,
+            run_in_background: Some(background),
+            dangerously_disable_sandbox: Some(true),
+            namespace_restrictions: None,
+            isolate_network: None,
+            filesystem_mode: None,
+            allowed_mounts: None,
+        }
+    }
+
+    /// A scratch dir whose pid file lists every process the test started;
+    /// dropping it SIGKILLs any of them still alive, so a failing run
+    /// (the old code) does not leave a `sleep 300` behind.
+    struct Pids {
+        dir: PathBuf,
+    }
+
+    impl Pids {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "claw-bash-kill-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+        fn file(&self) -> PathBuf {
+            self.dir.join("pids")
+        }
+        /// Shell pid first (its own process group leader), then the sleep.
+        fn script(&self) -> String {
+            let f = self.file();
+            let f = f.display();
+            format!("echo $$ > '{f}'; sleep 300 & echo $! >> '{f}'; wait")
+        }
+        fn read(&self) -> Vec<i32> {
+            for _ in 0..100 {
+                let text = std::fs::read_to_string(self.file()).unwrap_or_default();
+                let pids: Vec<i32> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
+                if pids.len() >= 2 {
+                    return pids;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!(
+                "command never recorded its pids in {}",
+                self.file().display()
+            );
+        }
+    }
+
+    impl Drop for Pids {
+        fn drop(&mut self) {
+            let text = std::fs::read_to_string(self.file()).unwrap_or_default();
+            for pid in text.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+                if let Some(pid) = Pid::from_raw(pid).filter(|_| pid > 1) {
+                    let _ = kill_process(pid, Signal::KILL);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// `kill(pid, 0)`: true while the pid exists, zombie included.
+    fn exists(pid: i32) -> bool {
+        Pid::from_raw(pid).is_some_and(|pid| test_kill_process(pid).is_ok())
+    }
+
+    fn gone_within(pid: i32, limit: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if !exists(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !exists(pid)
+    }
+
+    fn assert_all_gone(pids: &[i32], dir: &Path) {
+        for &pid in pids {
+            assert!(
+                gone_within(pid, Duration::from_secs(3)),
+                "pid {pid} (from {}) is still alive or an unreaped zombie",
+                dir.display()
+            );
+        }
+        // The shell was its own group leader, so nothing in its group is left.
+        let group_left =
+            Pid::from_raw(pids[0]).is_some_and(|pgid| test_kill_process_group(pgid).is_ok());
+        assert!(!group_left, "process group {} still has members", pids[0]);
+    }
+
+    #[test]
+    fn timed_out_command_leaves_no_live_descendant() {
+        let pids = Pids::new("timeout");
+        let start = Instant::now();
+        let output = execute_bash(input(pids.script(), Some(500), false)).unwrap();
+        assert!(output.interrupted);
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("timeout")
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_all_gone(&pids.read(), &pids.dir);
+    }
+
+    #[test]
+    fn cancelled_command_leaves_no_live_descendant() {
+        let pids = Pids::new("cancel");
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                flag.store(true, Ordering::Relaxed);
+            })
+        };
+        let start = Instant::now();
+        // No timeout: only the cancel flag can end it.
+        let output = with_bash_cancel(flag.clone(), || {
+            execute_bash(input(pids.script(), None, false))
+        })
+        .unwrap();
+        setter.join().unwrap();
+        assert!(output.interrupted);
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("cancelled")
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_all_gone(&pids.read(), &pids.dir);
+
+        // A flag already set means the next command never starts.
+        let marker = pids.dir.join("ran");
+        let output = with_bash_cancel(flag, || {
+            execute_bash(input(format!("touch '{}'", marker.display()), None, false))
+        })
+        .unwrap();
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("cancelled")
+        );
+        assert!(!marker.exists());
+        // Outside the scope, the thread has no cancel flag again.
+        assert!(super::current_cancel().is_none());
+    }
+
+    #[test]
+    fn background_command_is_reaped_when_it_exits() {
+        let output = execute_bash(input("exit 0".into(), None, true)).unwrap();
+        let pid: i32 = output.background_task_id.unwrap().parse().unwrap();
+        assert!(
+            gone_within(pid, Duration::from_secs(5)),
+            "background shell {pid} exited but was never reaped (zombie)"
+        );
     }
 }
 
