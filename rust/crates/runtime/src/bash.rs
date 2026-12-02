@@ -123,6 +123,78 @@ fn sandbox_summary_is_empty(status: &Option<SandboxStatus>) -> bool {
         .is_none()
 }
 
+/// Extra variables a host lets through to bash, comma-separated: exact
+/// names or `PREFIX*`. `*` alone passes the whole environment (the old
+/// behaviour, an escape hatch). cherryd sets it from `[model]
+/// bash_env_allow`.
+const ENV_ALLOW_VAR: &str = "CLAW_BASH_ENV_ALLOW";
+
+/// What a command the model runs inherits from the host process: enough
+/// for a shell, a locale and the usual toolchain locators, nothing else.
+///
+/// Why: an allowlist, not a denylist of secret names. The daemon's env
+/// holds whatever its launcher put there (a systemd `EnvironmentFile`,
+/// launchd variables, a parent shell's `GITHUB_TOKEN`, `HF_TOKEN`,
+/// `AWS_*`), and a denylist misses every credential nobody thought to
+/// list. `SSH_AUTH_SOCK` is passed so `git` over ssh keeps working with
+/// the sandbox off; it is a socket path, not a key. The sandbox's own
+/// `HOME`/`TMPDIR` remap and the Linux launcher's variables are applied
+/// after this filter, so they always win. Anything a host needs beyond
+/// this list goes in `CLAW_BASH_ENV_ALLOW`, not here. Tested by
+/// `bash::tests::ambient_env_is_not_passed_to_bash`.
+const DEFAULT_ENV_ALLOW: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TERM",
+    "COLORTERM",
+    "LANG",
+    "LANGUAGE",
+    "LC_*",
+    "TZ",
+    "SSH_AUTH_SOCK",
+    "XDG_RUNTIME_DIR",
+    "__CF_USER_TEXT_ENCODING",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOROOT",
+    "NVM_DIR",
+    "PYENV_ROOT",
+];
+
+fn env_name_allowed(name: &str, extra: &[&str]) -> bool {
+    DEFAULT_ENV_ALLOW
+        .iter()
+        .chain(extra.iter())
+        .any(|pattern| match pattern.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
+            None => name == *pattern,
+        })
+}
+
+/// The filtered environment for a bash child, or `None` when the host
+/// opted back into full inheritance with `CLAW_BASH_ENV_ALLOW=*`.
+fn passthrough_env() -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    let raw = env::var(ENV_ALLOW_VAR).unwrap_or_default();
+    let extra: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if extra.contains(&"*") {
+        return None;
+    }
+    Some(
+        env::vars_os()
+            .filter(|(name, _)| name.to_str().is_some_and(|n| env_name_allowed(n, &extra)))
+            .collect(),
+    )
+}
+
 /// Executes a shell command with the requested sandbox settings.
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
@@ -318,12 +390,18 @@ fn prepare_command(
         let mut prepared = Command::new(launcher.program);
         prepared.args(launcher.args);
         prepared.current_dir(cwd);
+        if let Some(vars) = passthrough_env() {
+            prepared.env_clear().envs(vars);
+        }
         prepared.envs(launcher.env);
         return prepared;
     }
 
     let mut prepared = Command::new("sh");
     prepared.arg("-lc").arg(command).current_dir(cwd);
+    if let Some(vars) = passthrough_env() {
+        prepared.env_clear().envs(vars);
+    }
     if sandbox_status.filesystem_active {
         prepared.env("HOME", cwd.join(".sandbox-home"));
         prepared.env("TMPDIR", cwd.join(".sandbox-tmp"));
@@ -345,11 +423,17 @@ fn prepare_tokio_command(
         if let Some(launcher) = build_linux_sandbox_command(command, cwd, sandbox_status) {
             let mut cmd = TokioCommand::new(launcher.program);
             cmd.args(launcher.args);
+            if let Some(vars) = passthrough_env() {
+                cmd.env_clear().envs(vars);
+            }
             cmd.envs(launcher.env);
             cmd
         } else {
             let mut cmd = TokioCommand::new("sh");
             cmd.arg("-lc").arg(command);
+            if let Some(vars) = passthrough_env() {
+                cmd.env_clear().envs(vars);
+            }
             if sandbox_status.filesystem_active {
                 cmd.env("HOME", cwd.join(".sandbox-home"));
                 cmd.env("TMPDIR", cwd.join(".sandbox-tmp"));
@@ -391,6 +475,97 @@ mod tests {
         assert_eq!(output.stdout, "hello");
         assert!(!output.interrupted);
         assert!(output.sandbox_status.is_some());
+    }
+
+    fn env_of(dangerously_disable_sandbox: bool, background_file: Option<&str>) -> String {
+        let command = match background_file {
+            Some(path) => format!("env > '{path}'"),
+            None => String::from("env"),
+        };
+        let output = execute_bash(BashCommandInput {
+            command,
+            timeout: Some(5_000),
+            description: None,
+            run_in_background: Some(background_file.is_some()),
+            dangerously_disable_sandbox: Some(dangerously_disable_sandbox),
+            namespace_restrictions: Some(false),
+            isolate_network: Some(false),
+            filesystem_mode: Some(FilesystemIsolationMode::WorkspaceOnly),
+            allowed_mounts: None,
+        })
+        .expect("bash command should execute");
+        match background_file {
+            None => output.stdout,
+            Some(path) => {
+                for _ in 0..100 {
+                    if let Ok(text) = std::fs::read_to_string(path) {
+                        if text.contains("PATH=") {
+                            return text;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                panic!("background env never wrote {path}");
+            }
+        }
+    }
+
+    /// Attack shape: a credential sitting in the daemon's environment
+    /// (an `EnvironmentFile`, a launchd plist, a parent shell) must not
+    /// reach a command the model runs, sandboxed or not, foreground or
+    /// background. What a shell needs to work still arrives.
+    #[test]
+    fn ambient_env_is_not_passed_to_bash() {
+        let _guard = crate::test_env_lock();
+        std::env::remove_var(super::ENV_ALLOW_VAR);
+        std::env::set_var("CLAW_TEST_AMBIENT_SECRET", "hunter2-ambient");
+        std::env::set_var("HF_TOKEN", "hunter2-hf");
+        std::env::set_var("LC_CLAWTEST", "kept-locale");
+        let dir = std::env::temp_dir().join(format!("claw-bash-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bg = dir.join("bg.txt");
+        let outputs = [
+            env_of(false, None),
+            env_of(true, None),
+            env_of(true, Some(bg.to_str().unwrap())),
+        ];
+        std::env::remove_var("CLAW_TEST_AMBIENT_SECRET");
+        std::env::remove_var("HF_TOKEN");
+        std::env::remove_var("LC_CLAWTEST");
+        let _ = std::fs::remove_dir_all(&dir);
+        for env in &outputs {
+            assert!(!env.contains("hunter2"), "ambient secret leaked:\n{env}");
+            assert!(env.contains("PATH="), "PATH missing:\n{env}");
+            assert!(env.contains("HOME="), "HOME missing:\n{env}");
+            assert!(
+                env.contains("LC_CLAWTEST=kept-locale"),
+                "LC_* dropped:\n{env}"
+            );
+        }
+        // The sandbox's HOME remap still wins over the passed-through HOME.
+        assert!(outputs[0].contains(".sandbox-home"), "{}", outputs[0]);
+    }
+
+    /// `CLAW_BASH_ENV_ALLOW` adds names and `PREFIX*` patterns per host;
+    /// `*` alone restores full inheritance.
+    #[test]
+    fn env_allowlist_is_extendable_per_host() {
+        let _guard = crate::test_env_lock();
+        std::env::set_var("CLAW_TEST_EXTRA", "extra-ok");
+        std::env::set_var("CLAWPFX_ONE", "pfx-ok");
+        std::env::set_var("CLAW_TEST_OTHER", "other-dropped");
+        std::env::set_var(super::ENV_ALLOW_VAR, " CLAW_TEST_EXTRA , CLAWPFX_* ");
+        let extended = env_of(true, None);
+        std::env::set_var(super::ENV_ALLOW_VAR, "*");
+        let inherit = env_of(true, None);
+        std::env::remove_var(super::ENV_ALLOW_VAR);
+        std::env::remove_var("CLAW_TEST_EXTRA");
+        std::env::remove_var("CLAWPFX_ONE");
+        std::env::remove_var("CLAW_TEST_OTHER");
+        assert!(extended.contains("CLAW_TEST_EXTRA=extra-ok"), "{extended}");
+        assert!(extended.contains("CLAWPFX_ONE=pfx-ok"), "{extended}");
+        assert!(!extended.contains("other-dropped"), "{extended}");
+        assert!(inherit.contains("other-dropped"), "{inherit}");
     }
 
     #[test]
