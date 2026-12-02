@@ -43,6 +43,13 @@ pub fn estimate_session_tokens(session: &Session) -> usize {
     estimate_messages_tokens(&session.messages)
 }
 
+/// Same chars/4 estimate as [`estimate_session_tokens`], for the system
+/// prompt parts a request carries.
+#[must_use]
+pub fn estimate_system_prompt_tokens(parts: &[String]) -> usize {
+    parts.iter().map(|part| part.len() / 4 + 1).sum()
+}
+
 /// Same estimate as [`estimate_session_tokens`], for a slice of messages.
 pub(crate) fn estimate_messages_tokens(messages: &[ConversationMessage]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()

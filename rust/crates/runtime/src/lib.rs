@@ -53,9 +53,9 @@ pub use bash::{execute_bash, with_bash_cancel, BashCommandInput, BashCommandOutp
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};
 pub use branch_lock::{detect_branch_lock_collisions, BranchLockCollision, BranchLockIntent};
 pub use compact::{
-    compact_session, estimate_session_tokens, format_compact_summary,
-    get_compact_continuation_message, should_compact, trim_tool_results, CompactionConfig,
-    CompactionResult, ToolResultTrim,
+    compact_session, estimate_session_tokens, estimate_system_prompt_tokens,
+    format_compact_summary, get_compact_continuation_message, should_compact, trim_tool_results,
+    CompactionConfig, CompactionResult, ToolResultTrim,
 };
 pub use config::{
     ConfigEntry, ConfigError, ConfigLoader, ConfigSource, McpConfigCollection,

@@ -6,8 +6,9 @@ use serde_json::{Map, Value};
 use telemetry::SessionTracer;
 
 use crate::compact::{
-    compact_session, estimate_messages_tokens, estimate_session_tokens, trim_tool_results,
-    CompactionConfig, CompactionResult, ToolResultTrim,
+    compact_session, estimate_messages_tokens, estimate_session_tokens,
+    estimate_system_prompt_tokens, trim_tool_results, CompactionConfig, CompactionResult,
+    ToolResultTrim,
 };
 use crate::config::RuntimeFeatureConfig;
 use crate::hooks::{HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner};
@@ -195,6 +196,10 @@ pub struct ConversationRuntime<C, T> {
     context_baseline: Option<ContextBaseline>,
     /// Told about every automatic context fit, before the call it was for.
     context_fit_reporter: Option<Box<dyn FnMut(&ContextFit)>>,
+    /// Estimated size of the tool schemas the embedder's client sends with
+    /// every request. The runtime never sees them (`ApiRequest` carries the
+    /// system prompt and messages only), so the embedder supplies it.
+    tool_schema_tokens: u64,
 }
 
 /// The prompt size the provider reported for one request, keyed to the
@@ -265,6 +270,7 @@ where
             health_probe_enabled: true,
             context_baseline: None,
             context_fit_reporter: None,
+            tool_schema_tokens: 0,
         }
     }
 
@@ -310,6 +316,14 @@ where
     #[must_use]
     pub fn with_auto_compaction_input_tokens_threshold(mut self, threshold: u32) -> Self {
         self.auto_compaction_input_tokens_threshold = threshold;
+        self
+    }
+
+    /// Tell the runtime how many tokens the tool schemas add to every
+    /// request (see [`Self::estimated_context_tokens`]); 0 by default.
+    #[must_use]
+    pub fn with_tool_schema_tokens(mut self, tokens: u64) -> Self {
+        self.tool_schema_tokens = tokens;
         self
     }
 
@@ -688,9 +702,35 @@ where
         compact_session(&self.session, config)
     }
 
+    /// Estimated size of the conversation history alone.
     #[must_use]
     pub fn estimated_tokens(&self) -> usize {
         estimate_session_tokens(&self.session)
+    }
+
+    /// Estimated size of the system prompt as sent (every part).
+    #[must_use]
+    pub fn system_prompt_tokens(&self) -> u64 {
+        estimate_system_prompt_tokens(&self.system_prompt) as u64
+    }
+
+    /// The tool-schema estimate set with [`Self::with_tool_schema_tokens`].
+    #[must_use]
+    pub fn tool_schema_tokens(&self) -> u64 {
+        self.tool_schema_tokens
+    }
+
+    /// Estimated size of the whole next request: history, system prompt
+    /// and tool schemas. The same estimate the auto-compaction trigger
+    /// uses when no call has reported a prompt size to anchor on.
+    #[must_use]
+    pub fn estimated_context_tokens(&self) -> u64 {
+        estimate_session_tokens(&self.session) as u64 + self.request_overhead_tokens()
+    }
+
+    /// What every request carries besides the history.
+    fn request_overhead_tokens(&self) -> u64 {
+        self.system_prompt_tokens() + self.tool_schema_tokens
     }
 
     #[must_use]
@@ -727,11 +767,19 @@ where
     /// already there or nothing could be trimmed. Not reported to the
     /// context-fit reporter: the embedder reports its own recovery.
     pub fn trim_tool_results_to_fit(&mut self) -> Option<ContextFit> {
-        let before = projected_context_tokens(self.context_baseline, &self.session);
+        let before = projected_context_tokens(
+            self.context_baseline,
+            &self.session,
+            self.request_overhead_tokens(),
+        );
         let trim = self.trim_tool_results_to_target();
         (trim.results_trimmed > 0).then(|| ContextFit {
             tokens_before: before,
-            tokens_after: projected_context_tokens(self.context_baseline, &self.session),
+            tokens_after: projected_context_tokens(
+                self.context_baseline,
+                &self.session,
+                self.request_overhead_tokens(),
+            ),
             limit_tokens: u64::from(self.auto_compaction_input_tokens_threshold),
             removed_message_count: 0,
             tool_results_trimmed: trim.results_trimmed,
@@ -754,7 +802,11 @@ where
     /// the provider's real count.
     fn trim_tool_results_to_target(&mut self) -> ToolResultTrim {
         let target = self.fit_target();
-        let projected = projected_context_tokens(self.context_baseline, &self.session);
+        let projected = projected_context_tokens(
+            self.context_baseline,
+            &self.session,
+            self.request_overhead_tokens(),
+        );
         if projected <= target {
             return ToolResultTrim::default();
         }
@@ -776,7 +828,11 @@ where
     }
 
     fn maybe_auto_compact(&mut self, trim: bool) -> Option<AutoCompactionEvent> {
-        let before = projected_context_tokens(self.context_baseline, &self.session);
+        let before = projected_context_tokens(
+            self.context_baseline,
+            &self.session,
+            self.request_overhead_tokens(),
+        );
         if before < u64::from(self.auto_compaction_input_tokens_threshold) {
             return None;
         }
@@ -805,7 +861,11 @@ where
         }
         let fit = ContextFit {
             tokens_before: before,
-            tokens_after: projected_context_tokens(self.context_baseline, &self.session),
+            tokens_after: projected_context_tokens(
+                self.context_baseline,
+                &self.session,
+                self.request_overhead_tokens(),
+            ),
             limit_tokens: u64::from(self.auto_compaction_input_tokens_threshold),
             removed_message_count: removed,
             tool_results_trimmed: trimmed.results_trimmed,
@@ -959,16 +1019,27 @@ fn compaction_count(session: &Session) -> u32 {
 /// reply, tool output, a new user message) are not in it, so they are added
 /// as a local estimate. When no call has reported usage, or the history was
 /// rewritten since (compaction, an embedder's `/clear` or `/compact`
-/// through `session_mut`), the whole session is estimated instead. The
-/// estimate excludes the system prompt and tool schemas; overflow recovery
-/// in the embedder stays the backstop for that error.
-fn projected_context_tokens(baseline: Option<ContextBaseline>, session: &Session) -> u64 {
+/// through `session_mut`), the whole request is estimated instead.
+///
+/// Why: that estimate adds `overhead` (system prompt plus tool schemas,
+/// `request_overhead_tokens`), because the provider's count includes them.
+/// Without it the projection dropped by that much whenever the baseline
+/// lapsed, so right after a compaction the trigger and the 70% fit target
+/// let through a request the next reported count put over the threshold.
+/// With it, compaction fires at the same history size with or without a
+/// baseline (`fallback_projection_counts_the_system_prompt`,
+/// `fallback_projection_counts_tool_schemas`).
+fn projected_context_tokens(
+    baseline: Option<ContextBaseline>,
+    session: &Session,
+    overhead: u64,
+) -> u64 {
     match baseline {
         Some(base) if baseline_applies(base, session) => {
             base.prompt_tokens
                 + estimate_messages_tokens(&session.messages[base.message_count..]) as u64
         }
-        _ => estimate_session_tokens(session) as u64,
+        _ => estimate_session_tokens(session) as u64 + overhead,
     }
 }
 
@@ -2267,13 +2338,19 @@ mod tests {
 
         // The reported prompt covers message 0; message 1 (~1k) is new.
         assert_eq!(
-            projected_context_tokens(Some(baseline), &session),
+            projected_context_tokens(Some(baseline), &session, 0),
             10_000 + estimate_messages_tokens(&session.messages[1..]) as u64
         );
-        // No call has reported yet: estimate everything.
+        // No call has reported yet: estimate everything, the system prompt
+        // and tool schemas (`overhead`) included.
         assert_eq!(
-            projected_context_tokens(None, &session),
-            estimate_session_tokens(&session) as u64
+            projected_context_tokens(None, &session, 3_000),
+            estimate_session_tokens(&session) as u64 + 3_000
+        );
+        // A reported prompt already counts them.
+        assert_eq!(
+            projected_context_tokens(Some(baseline), &session, 3_000),
+            10_000 + estimate_messages_tokens(&session.messages[1..]) as u64
         );
         // The history was rewritten under the baseline (fewer messages, or a
         // compaction recorded since): the reported number no longer applies.
@@ -2282,12 +2359,12 @@ mod tests {
             ..baseline
         };
         assert_eq!(
-            projected_context_tokens(Some(shrunk), &session),
+            projected_context_tokens(Some(shrunk), &session, 0),
             estimate_session_tokens(&session) as u64
         );
         session.record_compaction("summary", 1);
         assert_eq!(
-            projected_context_tokens(Some(baseline), &session),
+            projected_context_tokens(Some(baseline), &session, 0),
             estimate_session_tokens(&session) as u64
         );
     }
@@ -2749,6 +2826,114 @@ mod tests {
             recorded[0].contains(r#""path": "/home/someone/project""#),
             "probe should carry an explicit path, got: {}",
             recorded[0]
+        );
+    }
+
+    /// Replies "ok" and reports no usage, so the runtime never gets a
+    /// baseline and every projection is the fallback estimate.
+    struct NoUsageApi {
+        calls: usize,
+    }
+
+    impl ApiClient for NoUsageApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.calls += 1;
+            Ok(vec![
+                AssistantEvent::TextDelta("ok".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    fn seeded_history(messages: usize, chars_each: usize) -> Session {
+        let mut session = Session::new();
+        for i in 0..messages {
+            if i % 2 == 0 {
+                session
+                    .push_user_text("u".repeat(chars_each))
+                    .expect("seed");
+            } else {
+                session
+                    .push_message(crate::session::ConversationMessage::assistant(vec![
+                        ContentBlock::Text {
+                            text: "a".repeat(chars_each),
+                        },
+                    ]))
+                    .expect("seed");
+            }
+        }
+        session
+    }
+
+    // F42-129: with no reported prompt to anchor on (a fresh or rehydrated
+    // session, or right after a compaction), the trigger estimates the
+    // request. The request carries the system prompt as well as the
+    // history, so the estimate must count it: here the history alone
+    // (~6k) is under the 10k threshold, history plus system prompt (~11k)
+    // is not.
+    #[test]
+    fn fallback_projection_counts_the_system_prompt() {
+        let mut runtime = ConversationRuntime::new(
+            seeded_history(6, 4_000),
+            NoUsageApi { calls: 0 },
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["s".repeat(12_000), "t".repeat(8_000)],
+        )
+        .with_auto_compaction_input_tokens_threshold(10_000);
+        assert!(runtime.estimated_tokens() < 10_000);
+
+        let summary = runtime.run_turn("next", None).expect("turn");
+        assert!(
+            summary.auto_compaction.is_some(),
+            "history + system prompt is over the threshold, so the call compacts first"
+        );
+    }
+
+    #[test]
+    fn fallback_projection_counts_tool_schemas() {
+        let runtime = |tool_schema_tokens| {
+            ConversationRuntime::new(
+                seeded_history(6, 4_000),
+                NoUsageApi { calls: 0 },
+                StaticToolExecutor::new(),
+                PermissionPolicy::new(PermissionMode::DangerFullAccess),
+                vec!["s".repeat(400)],
+            )
+            .with_auto_compaction_input_tokens_threshold(10_000)
+            .with_tool_schema_tokens(tool_schema_tokens)
+        };
+        let mut without = runtime(0);
+        assert!(without
+            .run_turn("next", None)
+            .expect("turn")
+            .auto_compaction
+            .is_none());
+        let mut with = runtime(5_000);
+        assert!(with
+            .run_turn("next", None)
+            .expect("turn")
+            .auto_compaction
+            .is_some());
+    }
+
+    // F42-129: `/context` reports the whole request, not just the history.
+    #[test]
+    fn estimated_context_tokens_adds_system_prompt_and_tool_schemas() {
+        let runtime = ConversationRuntime::new(
+            seeded_history(2, 400),
+            NoUsageApi { calls: 0 },
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["b".repeat(8_000), "p".repeat(4_000), "i".repeat(400)],
+        )
+        .with_tool_schema_tokens(3_000);
+        assert_eq!(runtime.estimated_tokens(), 2 * 101);
+        assert_eq!(runtime.system_prompt_tokens(), 2_001 + 1_001 + 101);
+        assert_eq!(runtime.tool_schema_tokens(), 3_000);
+        assert_eq!(
+            runtime.estimated_context_tokens(),
+            2 * 101 + 2_001 + 1_001 + 101 + 3_000
         );
     }
 }
