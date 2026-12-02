@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::sync::{Mutex as StdMutex, OnceLock};
 
 use api::{
-    ApiError, ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
-    ContentBlockStopEvent, InputContentBlock, InputMessage, MessageDeltaEvent, MessageRequest,
-    OpenAiCompatClient, OpenAiCompatConfig, OutputContentBlock, ProviderClient, StreamEvent,
-    ToolChoice, ToolDefinition,
+    build_chat_completion_request, ApiError, ContentBlockDelta, ContentBlockDeltaEvent,
+    ContentBlockStartEvent, ContentBlockStopEvent, InputContentBlock, InputMessage,
+    MessageDeltaEvent, MessageRequest, OpenAiCompatClient, OpenAiCompatConfig, OutputContentBlock,
+    ProviderClient, StreamEvent, ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -351,6 +351,324 @@ async fn openai_streaming_requests_opt_into_usage_chunks() {
     let body: serde_json::Value = serde_json::from_str(&request.body).expect("json body");
     assert_eq!(body["stream"], json!(true));
     assert_eq!(body["stream_options"], json!({"include_usage": true}));
+}
+
+/// Drain a stream into its events.
+async fn collect_events(sse: &str) -> Vec<StreamEvent> {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+    let client = OpenAiCompatClient::new("openai-test-key", OpenAiCompatConfig::openai())
+        .with_base_url(server.base_url());
+    let mut stream = client
+        .stream_message(&sample_request(false))
+        .await
+        .expect("stream should start");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next_event().await.expect("event should parse") {
+        events.push(event);
+    }
+    events
+}
+
+fn streamed_text(events: &[StreamEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                delta: ContentBlockDelta::TextDelta { text },
+                ..
+            }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn final_delta(events: &[StreamEvent]) -> &MessageDeltaEvent {
+    events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::MessageDelta(delta) => Some(delta),
+            _ => None,
+        })
+        .expect("stream should end with a message delta")
+}
+
+// F42-129: a server that ends frames with `\r\n\r\n` and one that ends them
+// with `\n\n` can share a buffer (a proxy re-framing part of a stream). The
+// frame boundary is whichever delimiter comes first.
+#[tokio::test]
+async fn stream_frames_split_on_the_earliest_delimiter() {
+    let sse = concat!(
+        "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\r\n\r\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n",
+        "data: [DONE]\n\n"
+    );
+    let events = collect_events(sse).await;
+    assert_eq!(streamed_text(&events), "Hello world");
+    assert_eq!(
+        final_delta(&events).delta.stop_reason.as_deref(),
+        Some("end_turn")
+    );
+}
+
+// F42-129: a server that closes the connection after its last frame without
+// the blank line (no `[DONE]` either) still delivered that frame. Here it
+// carries the finish reason and the usage.
+#[tokio::test]
+async fn stream_flushes_an_unterminated_final_frame_at_eof() {
+    let sse = concat!(
+        "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],",
+        "\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}"
+    );
+    let events = collect_events(sse).await;
+    assert_eq!(streamed_text(&events), "Hi");
+    let delta = final_delta(&events);
+    assert_eq!(delta.delta.stop_reason.as_deref(), Some("length"));
+    assert_eq!(delta.usage.output_tokens, 4);
+}
+
+// F42-129: OpenAI-style servers report the cached part of the prompt as
+// `prompt_tokens_details.cached_tokens`, inside `prompt_tokens` (llama.cpp
+// v1.1.0 `server-task.cpp` sends it too). It maps to the Anthropic-shaped
+// split: `input_tokens` is the uncached rest, so the sum of the three
+// prompt fields is still `prompt_tokens`.
+#[tokio::test]
+async fn streaming_usage_splits_out_cached_prompt_tokens() {
+    let sse = concat!(
+        "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":4,",
+        "\"prompt_tokens_details\":{\"cached_tokens\":700}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let usage = final_delta(&collect_events(sse).await).usage.clone();
+    assert_eq!(usage.cache_read_input_tokens, 700);
+    assert_eq!(usage.input_tokens, 200);
+    assert_eq!(usage.output_tokens, 4);
+    assert_eq!(
+        usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens,
+        900
+    );
+}
+
+#[tokio::test]
+async fn streaming_usage_without_details_reads_zero_cached() {
+    let sse = concat!(
+        "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+        "data: {\"id\":\"c\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":4,",
+        "\"prompt_tokens_details\":null}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let usage = final_delta(&collect_events(sse).await).usage.clone();
+    assert_eq!(usage.cache_read_input_tokens, 0);
+    assert_eq!(usage.input_tokens, 900);
+}
+
+#[tokio::test]
+async fn send_message_splits_out_cached_prompt_tokens() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let body = concat!(
+        "{\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"message\":{\"role\":\"assistant\",",
+        "\"content\":\"Hi\",\"tool_calls\":[]},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":2,",
+        "\"prompt_tokens_details\":{\"cached_tokens\":32}}}"
+    );
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response("200 OK", "application/json", body)],
+    )
+    .await;
+    let client = OpenAiCompatClient::new("openai-test-key", OpenAiCompatConfig::openai())
+        .with_base_url(server.base_url());
+    let response = client
+        .send_message(&sample_request(false))
+        .await
+        .expect("request should succeed");
+    assert_eq!(response.usage.cache_read_input_tokens, 32);
+    assert_eq!(response.usage.input_tokens, 18);
+    assert_eq!(response.total_tokens(), 52);
+}
+
+/// A request shaped like cherryd's: a long system prompt, assistant history
+/// with reasoning, text and parallel tool calls, tool results (text and
+/// JSON), two tools with nested schemas, sampling extensions and a
+/// reasoning effort. claw-code's request model has no image block, so there
+/// is no image to cover.
+fn realistic_request() -> MessageRequest {
+    MessageRequest {
+        model: "qwen3.8-27b".to_string(),
+        max_tokens: 16_384,
+        messages: vec![
+            InputMessage {
+                role: "user".to_string(),
+                content: vec![InputContentBlock::Text {
+                    text: "Read notes.txt and src/main.rs — then say \"done\" ✓".to_string(),
+                }],
+            },
+            InputMessage {
+                role: "assistant".to_string(),
+                content: vec![
+                    InputContentBlock::Thinking {
+                        thinking: "Two reads, in parallel.\nThen answer.".to_string(),
+                        signature: None,
+                    },
+                    InputContentBlock::Text {
+                        text: "Reading both files.".to_string(),
+                    },
+                    InputContentBlock::ToolUse {
+                        id: "call_1".to_string(),
+                        name: "read_file".to_string(),
+                        input: json!({"path": "notes.txt", "limit": 200}),
+                    },
+                    InputContentBlock::ToolUse {
+                        id: "call_2".to_string(),
+                        name: "read_file".to_string(),
+                        input: json!({"path": "src/main.rs"}),
+                    },
+                ],
+            },
+            InputMessage {
+                role: "user".to_string(),
+                content: vec![
+                    InputContentBlock::ToolResult {
+                        tool_use_id: "call_1".to_string(),
+                        content: vec![ToolResultContentBlock::Text {
+                            text: "the answer is 42\n\ttabs, \"quotes\" and \\ backslashes\n"
+                                .to_string(),
+                        }],
+                        is_error: false,
+                    },
+                    InputContentBlock::ToolResult {
+                        tool_use_id: "call_2".to_string(),
+                        content: vec![ToolResultContentBlock::Json {
+                            value: json!({"error": "not found", "path": "src/main.rs"}),
+                        }],
+                        is_error: true,
+                    },
+                ],
+            },
+            InputMessage::user_text("And now?"),
+        ],
+        system: Some("You are cherry.\n\n# Tools\nCall them.".repeat(40)),
+        tools: Some(vec![
+            ToolDefinition {
+                name: "read_file".to_string(),
+                description: Some("Read a text file.".to_string()),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "offset": {"type": "integer", "minimum": 0},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["path"]
+                }),
+            },
+            ToolDefinition {
+                name: "edit_file".to_string(),
+                description: None,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "edits": {"type": "array", "items": {
+                            "type": "object",
+                            "properties": {"old": {"type": "string"}, "new": {"type": "string"}}
+                        }}
+                    }
+                }),
+            },
+        ]),
+        tool_choice: Some(ToolChoice::Auto),
+        stream: false,
+        temperature: Some(0.6),
+        top_p: Some(0.95),
+        top_k: Some(20),
+        min_p: Some(0.0),
+        repeat_penalty: Some(1.05),
+        reasoning_effort: Some("high".to_string()),
+        ..Default::default()
+    }
+}
+
+// F42-129: cherryd relies on the backends' KV prefix cache, which matches
+// the prompt the chat template renders from these bytes. The body on the
+// wire must stay exactly what `build_chat_completion_request` serializes
+// (what reqwest's `.json()` sent before the single-pass change).
+#[tokio::test]
+async fn request_body_is_byte_identical_to_the_built_payload() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let sse = concat!(
+        "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+    let config = OpenAiCompatConfig::openai();
+    let client =
+        OpenAiCompatClient::new("openai-test-key", config).with_base_url(server.base_url());
+    let request = realistic_request();
+    let mut stream = client.stream_message(&request).await.expect("stream");
+    while stream.next_event().await.expect("event").is_some() {}
+
+    let expected = serde_json::to_vec(&build_chat_completion_request(
+        &request.clone().with_streaming(),
+        config,
+    ))
+    .expect("serialize");
+    let captured = state.lock().await;
+    let sent = captured.first().expect("captured request");
+    assert_eq!(sent.body.as_bytes(), expected.as_slice());
+    assert_eq!(
+        sent.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        sent.headers.get("content-length").map(String::as_str),
+        Some(expected.len().to_string().as_str())
+    );
+}
+
+/// llama.cpp's body for a prompt over the window, as its server builds it
+/// at tag v1.1.0 (commit 1715275): `format_error_response` in
+/// `tools/server/server-common.cpp` gives code/message/type, then
+/// `server_task_result_error::to_json` in `server-task.cpp` appends
+/// `n_prompt_tokens` and `n_ctx`; the message is the `send_error` call in
+/// `server-context.cpp`; keys keep insertion order (`ordered_json`).
+const LLAMACPP_V1_1_0_OVERFLOW_BODY: &str = "{\"error\":{\"code\":400,\"message\":\"request (131072 tokens) exceeds the available context size (98304 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":131072,\"n_ctx\":98304}}";
+
+// F42-149: a well-formed error displays `type: message` and used to drop
+// the body, so `n_ctx` never reached cherryd's overflow recovery.
+#[tokio::test]
+async fn llamacpp_context_overflow_error_keeps_n_ctx_in_its_text() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response(
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            LLAMACPP_V1_1_0_OVERFLOW_BODY,
+        )],
+    )
+    .await;
+    let client = OpenAiCompatClient::new("openai-test-key", OpenAiCompatConfig::openai())
+        .with_base_url(server.base_url());
+    let Err(error) = client.stream_message(&sample_request(false)).await else {
+        panic!("an overflow must fail the request");
+    };
+    let text = error.to_string();
+    assert!(text.contains("(exceed_context_size_error)"), "{text}");
+    assert!(text.contains("n_ctx: 98304"), "{text}");
+    assert!(text.contains("n_prompt_tokens: 131072"), "{text}");
 }
 
 #[allow(clippy::await_holding_lock)]

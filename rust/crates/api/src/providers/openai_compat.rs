@@ -248,11 +248,20 @@ impl OpenAiCompatClient {
         &self,
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
+        // Why: one build and one serialization per request, shared by the
+        // size check and every retry. The bytes must stay exactly what
+        // reqwest's `.json(&payload)` sent (`serde_json::to_vec` of the
+        // built payload): local backends reuse their KV prefix cache only
+        // for a prompt rendered from the same messages, and cherryd leans on
+        // that cache. Checked by
+        // `encoded_body_matches_what_reqwest_json_sends` and the integration
+        // test `request_body_is_byte_identical_to_the_built_payload`.
+        let body = encode_request_body(request, self.config())?;
         let mut attempts = 0;
 
         let last_error = loop {
             attempts += 1;
-            let retryable_error = match self.send_raw_request(request).await {
+            let retryable_error = match self.send_raw_request(&body).await {
                 Ok(response) => match expect_success(response).await {
                     Ok(response) => return Ok(response),
                     Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => error,
@@ -275,19 +284,13 @@ impl OpenAiCompatClient {
         })
     }
 
-    async fn send_raw_request(
-        &self,
-        request: &MessageRequest,
-    ) -> Result<reqwest::Response, ApiError> {
-        // Pre-flight check: verify request body size against provider limits
-        check_request_body_size(request, self.config())?;
-
+    async fn send_raw_request(&self, body: &[u8]) -> Result<reqwest::Response, ApiError> {
         let request_url = chat_completions_endpoint(&self.base_url);
         self.http
             .post(&request_url)
             .header("content-type", "application/json")
             .bearer_auth(&self.api_key)
-            .json(&build_chat_completion_request(request, self.config()))
+            .body(body.to_vec())
             .send()
             .await
             .map_err(ApiError::from)
@@ -409,6 +412,13 @@ impl MessageStream {
                     }
                 }
                 None => {
+                    // Why: a server may close the connection right after
+                    // its last frame without the blank line that ends it
+                    // (and without `[DONE]`). That frame is complete data,
+                    // often the finish reason and usage, so parse it.
+                    for parsed in self.parser.finish()? {
+                        self.pending.extend(self.state.ingest_chunk(parsed)?);
+                    }
                     self.done = true;
                 }
             }
@@ -443,6 +453,16 @@ impl OpenAiSseParser {
         }
 
         Ok(events)
+    }
+
+    /// End of stream: whatever is left in the buffer is a final frame
+    /// that lacked its terminating blank line.
+    fn finish(&mut self) -> Result<Vec<ChatCompletionChunk>, ApiError> {
+        let rest = std::mem::take(&mut self.buffer);
+        let frame = String::from_utf8_lossy(&rest);
+        Ok(parse_sse_frame(&frame, &self.provider, &self.model)?
+            .into_iter()
+            .collect())
     }
 }
 
@@ -502,12 +522,7 @@ impl StreamState {
         }
 
         if let Some(usage) = chunk.usage {
-            self.usage = Some(Usage {
-                input_tokens: usage.prompt_tokens,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                output_tokens: usage.completion_tokens,
-            });
+            self.usage = Some(usage.to_usage());
         }
 
         for choice in chunk.choices {
@@ -788,6 +803,37 @@ struct OpenAiUsage {
     prompt_tokens: u32,
     #[serde(default)]
     completion_tokens: u32,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+}
+
+impl OpenAiUsage {
+    /// Why: OpenAI-style `prompt_tokens` includes the cached part
+    /// (`prompt_tokens_details.cached_tokens`, also sent by llama.cpp
+    /// v1.1.0, `server-task.cpp`); the Anthropic-shaped `Usage` keeps them
+    /// apart. So `input_tokens` is the uncached rest and the three prompt
+    /// fields still sum to `prompt_tokens`, the number cherryd and the
+    /// runtime's compaction trigger add up as the context size.
+    fn to_usage(&self) -> Usage {
+        let cached = self
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cached_tokens)
+            .unwrap_or(0)
+            .min(self.prompt_tokens);
+        Usage {
+            input_tokens: self.prompt_tokens - cached,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: cached,
+            output_tokens: self.completion_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -910,33 +956,23 @@ fn strip_routing_prefix(model: &str) -> &str {
     }
 }
 
-/// Estimate the serialized JSON size of a request payload in bytes.
-/// This is a pre-flight check to avoid hitting provider-specific size limits.
-pub fn estimate_request_body_size(request: &MessageRequest, config: OpenAiCompatConfig) -> usize {
-    let payload = build_chat_completion_request(request, config);
-    // serde_json::to_vec gives us the exact byte size of the serialized JSON
-    serde_json::to_vec(&payload).map_or(0, |v| v.len())
-}
-
-/// Pre-flight check for request body size against provider limits.
-/// Returns Ok(()) if the request is within limits, or an error with
-/// a clear message about the size limit being exceeded.
-pub fn check_request_body_size(
+/// The request body as sent: the built payload serialized once, refused
+/// before any HTTP call when it is over the provider's size limit
+/// (a pre-flight check against provider-specific limits).
+fn encode_request_body(
     request: &MessageRequest,
     config: OpenAiCompatConfig,
-) -> Result<(), ApiError> {
-    let estimated_bytes = estimate_request_body_size(request, config);
+) -> Result<Vec<u8>, ApiError> {
+    let body = serde_json::to_vec(&build_chat_completion_request(request, config))?;
     let max_bytes = config.max_request_body_bytes;
-
-    if estimated_bytes > max_bytes {
-        Err(ApiError::RequestBodySizeExceeded {
-            estimated_bytes,
+    if body.len() > max_bytes {
+        return Err(ApiError::RequestBodySizeExceeded {
+            estimated_bytes: body.len(),
             max_bytes,
             provider: config.provider_name,
-        })
-    } else {
-        Ok(())
+        });
     }
+    Ok(body)
 }
 
 /// Builds a chat completion request payload from a `MessageRequest`.
@@ -1388,18 +1424,15 @@ fn normalize_response(
             .finish_reason
             .map(|value| normalize_finish_reason(&value)),
         stop_sequence: None,
-        usage: Usage {
-            input_tokens: response
-                .usage
-                .as_ref()
-                .map_or(0, |usage| usage.prompt_tokens),
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            output_tokens: response
-                .usage
-                .as_ref()
-                .map_or(0, |usage| usage.completion_tokens),
-        },
+        usage: response.usage.as_ref().map_or(
+            Usage {
+                input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                output_tokens: 0,
+            },
+            OpenAiUsage::to_usage,
+        ),
         request_id: None,
     })
 }
@@ -1409,16 +1442,21 @@ fn parse_tool_arguments(arguments: &str) -> Value {
 }
 
 fn next_sse_frame(buffer: &mut Vec<u8>) -> Option<String> {
-    let separator = buffer
+    // Why: the frame ends at whichever terminator comes first. Checking
+    // `\n\n` first and falling back to `\r\n\r\n` merged a CRLF-framed
+    // event with the LF-framed one after it into one unparseable frame.
+    let lf = buffer
         .windows(2)
         .position(|window| window == b"\n\n")
-        .map(|position| (position, 2))
-        .or_else(|| {
-            buffer
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|position| (position, 4))
-        })?;
+        .map(|position| (position, 2));
+    let crlf = buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| (position, 4));
+    let separator = match (lf, crlf) {
+        (Some(lf), Some(crlf)) => Some(if crlf.0 < lf.0 { crlf } else { lf }),
+        (lf, crlf) => lf.or(crlf),
+    }?;
 
     let (position, separator_len) = separator;
     let frame = buffer.drain(..position + separator_len).collect::<Vec<_>>();
@@ -2815,7 +2853,9 @@ mod tests {
             ..Default::default()
         };
 
-        let size = super::estimate_request_body_size(&request, OpenAiCompatConfig::openai());
+        let size = super::encode_request_body(&request, OpenAiCompatConfig::openai())
+            .expect("small request encodes")
+            .len();
         // Should be non-zero and reasonable for a small request
         assert!(size > 0, "estimated size should be positive");
         assert!(size < 10_000, "small request should be under 10KB");
@@ -2832,9 +2872,9 @@ mod tests {
         };
 
         // Should pass for all providers with a small request
-        assert!(super::check_request_body_size(&request, OpenAiCompatConfig::openai()).is_ok());
-        assert!(super::check_request_body_size(&request, OpenAiCompatConfig::xai()).is_ok());
-        assert!(super::check_request_body_size(&request, OpenAiCompatConfig::dashscope()).is_ok());
+        assert!(super::encode_request_body(&request, OpenAiCompatConfig::openai()).is_ok());
+        assert!(super::encode_request_body(&request, OpenAiCompatConfig::xai()).is_ok());
+        assert!(super::encode_request_body(&request, OpenAiCompatConfig::dashscope()).is_ok());
     }
 
     #[test]
@@ -2849,7 +2889,7 @@ mod tests {
             ..Default::default()
         };
 
-        let result = super::check_request_body_size(&request, OpenAiCompatConfig::dashscope());
+        let result = super::encode_request_body(&request, OpenAiCompatConfig::dashscope());
         assert!(result.is_err(), "should fail for 7MB request to DashScope");
 
         let err = result.unwrap_err();
@@ -2881,13 +2921,13 @@ mod tests {
 
         // Should pass for OpenAI (100MB limit)
         assert!(
-            super::check_request_body_size(&request, OpenAiCompatConfig::openai()).is_ok(),
+            super::encode_request_body(&request, OpenAiCompatConfig::openai()).is_ok(),
             "10MB request should pass for OpenAI's 100MB limit"
         );
 
         // Should fail for DashScope (6MB limit)
         assert!(
-            super::check_request_body_size(&request, OpenAiCompatConfig::dashscope()).is_err(),
+            super::encode_request_body(&request, OpenAiCompatConfig::dashscope()).is_err(),
             "10MB request should fail for DashScope's 6MB limit"
         );
     }
@@ -2938,5 +2978,178 @@ mod tests {
         // Hosted providers keep the old behavior.
         let payload = build_chat_completion_request(&request, OpenAiCompatConfig::openai());
         assert_eq!(payload["model"], "qwen3.8-27b");
+    }
+
+    // F42-129: the single-pass body must be byte for byte what reqwest's
+    // `.json(&payload)` sent before, for a request shaped like cherryd's.
+    #[test]
+    fn encoded_body_matches_what_reqwest_json_sends() {
+        let mut request = assistant_history_with_thinking_request("qwen3.8-27b");
+        request.messages.push(InputMessage {
+            role: "assistant".to_string(),
+            content: vec![InputContentBlock::ToolUse {
+                id: "call_1".to_string(),
+                name: "read_file".to_string(),
+                input: json!({"path": "notes.txt", "limit": 200}),
+            }],
+        });
+        request.messages.push(InputMessage {
+            role: "user".to_string(),
+            content: vec![InputContentBlock::ToolResult {
+                tool_use_id: "call_1".to_string(),
+                content: vec![
+                    ToolResultContentBlock::Text {
+                        text: "line \"one\"\n\ttwo ✓ \\ three".to_string(),
+                    },
+                    ToolResultContentBlock::Json {
+                        value: json!({"b": 1, "a": [true, null, 2.5]}),
+                    },
+                ],
+                is_error: true,
+            }],
+        });
+        request.system = Some("You are cherry.\n\nUse tools.".repeat(50));
+        request.tools = Some(vec![ToolDefinition {
+            name: "read_file".to_string(),
+            description: Some("Read a file".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+                "required": ["path"]
+            }),
+        }]);
+        request.tool_choice = Some(ToolChoice::Auto);
+        request.stream = true;
+        request.temperature = Some(0.6);
+        request.top_k = Some(20);
+        request.min_p = Some(0.0);
+        request.repeat_penalty = Some(1.05);
+        request.reasoning_effort = Some("high".to_string());
+        let config = OpenAiCompatConfig::openai();
+
+        let old = reqwest::Client::new()
+            .post("http://127.0.0.1:1/v1/chat/completions")
+            .json(&build_chat_completion_request(&request, config))
+            .build()
+            .expect("request builds");
+        let old_bytes = old
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .expect("buffered body");
+        let new_bytes = super::encode_request_body(&request, config).expect("encodes");
+        assert_eq!(new_bytes.as_slice(), old_bytes);
+    }
+
+    #[test]
+    fn encoded_body_over_the_limit_is_refused_with_its_real_size() {
+        let request = MessageRequest {
+            model: "grok-3".to_string(),
+            max_tokens: 16,
+            messages: vec![InputMessage::user_text("x".repeat(300))],
+            ..Default::default()
+        };
+        let mut config = OpenAiCompatConfig::xai();
+        config.max_request_body_bytes = 100;
+        let size = serde_json::to_vec(&build_chat_completion_request(&request, config))
+            .expect("serialize")
+            .len();
+        match super::encode_request_body(&request, config) {
+            Err(ApiError::RequestBodySizeExceeded {
+                estimated_bytes,
+                max_bytes,
+                ..
+            }) => {
+                assert_eq!(estimated_bytes, size);
+                assert_eq!(max_bytes, 100);
+            }
+            other => panic!("expected a size refusal, got {other:?}"),
+        }
+    }
+
+    // F42-129: whichever of `\n\n` and `\r\n\r\n` comes first ends the frame.
+    #[test]
+    fn sse_frame_ends_at_the_earliest_delimiter() {
+        let mut buffer = b"data: a\r\n\r\ndata: b\n\ndata: c\r\n\r\ntail".to_vec();
+        assert_eq!(
+            super::next_sse_frame(&mut buffer).as_deref(),
+            Some("data: a")
+        );
+        assert_eq!(
+            super::next_sse_frame(&mut buffer).as_deref(),
+            Some("data: b")
+        );
+        assert_eq!(
+            super::next_sse_frame(&mut buffer).as_deref(),
+            Some("data: c")
+        );
+        assert_eq!(super::next_sse_frame(&mut buffer), None);
+        assert_eq!(buffer, b"tail");
+
+        let mut lf_first = b"data: x\n\ndata: y\r\n\r\n".to_vec();
+        assert_eq!(
+            super::next_sse_frame(&mut lf_first).as_deref(),
+            Some("data: x")
+        );
+        assert_eq!(
+            super::next_sse_frame(&mut lf_first).as_deref(),
+            Some("data: y")
+        );
+    }
+
+    #[test]
+    fn sse_parser_flushes_an_unterminated_frame_at_eof() {
+        let mut parser = super::OpenAiSseParser::with_context("OpenAI", "m");
+        let chunks = parser
+            .push(b"data: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}")
+            .expect("push");
+        assert!(chunks.is_empty(), "no terminator yet, so no frame");
+        let flushed = parser.finish().expect("finish");
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(
+            flushed[0].usage.as_ref().map(|u| u.completion_tokens),
+            Some(1)
+        );
+        assert!(parser.finish().expect("second finish").is_empty());
+        // A stream that ended cleanly leaves nothing (or only whitespace).
+        let mut clean = super::OpenAiSseParser::with_context("OpenAI", "m");
+        clean.push(b"data: [DONE]\n\n\n").expect("push");
+        assert!(clean.finish().expect("finish").is_empty());
+    }
+
+    #[test]
+    fn cached_tokens_split_from_prompt_tokens() {
+        let usage: super::OpenAiUsage = serde_json::from_value(json!({
+            "prompt_tokens": 1000, "completion_tokens": 7,
+            "prompt_tokens_details": {"cached_tokens": 960}
+        }))
+        .expect("usage");
+        let usage = usage.to_usage();
+        assert_eq!(
+            (usage.input_tokens, usage.cache_read_input_tokens),
+            (40, 960)
+        );
+        assert_eq!(usage.output_tokens, 7);
+
+        for absent in [
+            json!({"prompt_tokens": 1000, "completion_tokens": 7}),
+            json!({"prompt_tokens": 1000, "completion_tokens": 7, "prompt_tokens_details": {}}),
+            json!({"prompt_tokens": 1000, "completion_tokens": 7,
+                   "prompt_tokens_details": {"cached_tokens": null}}),
+        ] {
+            let usage: super::OpenAiUsage = serde_json::from_value(absent).expect("usage");
+            let usage = usage.to_usage();
+            assert_eq!(
+                (usage.input_tokens, usage.cache_read_input_tokens),
+                (1000, 0)
+            );
+        }
+        // A server reporting more cached than prompt cannot push input below 0.
+        let odd: super::OpenAiUsage = serde_json::from_value(json!({
+            "prompt_tokens": 5, "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 9}
+        }))
+        .expect("usage");
+        let odd = odd.to_usage();
+        assert_eq!((odd.input_tokens, odd.cache_read_input_tokens), (0, 5));
     }
 }

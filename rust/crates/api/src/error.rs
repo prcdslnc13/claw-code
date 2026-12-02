@@ -23,6 +23,15 @@ const CONTEXT_WINDOW_ERROR_MARKERS: &[&str] = &[
     "no parseable body",
 ];
 
+/// The numbers a server put in its context-overflow error body: llama.cpp's
+/// `exceed_context_size_error` carries `n_ctx` (the slot's window) and
+/// `n_prompt_tokens` (the prompt it refused).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextOverflowCounts {
+    pub n_ctx: u64,
+    pub n_prompt_tokens: Option<u64>,
+}
+
 #[derive(Debug)]
 pub enum ApiError {
     MissingCredentials {
@@ -191,6 +200,17 @@ impl ApiError {
         }
     }
 
+    /// The window and prompt size from a context-overflow error body, when
+    /// the server sent them (llama.cpp does; see [`ContextOverflowCounts`]).
+    #[must_use]
+    pub fn context_overflow_counts(&self) -> Option<ContextOverflowCounts> {
+        match self {
+            Self::Api { body, .. } => context_overflow_counts_in_body(body),
+            Self::RetriesExhausted { last_error, .. } => last_error.context_overflow_counts(),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn is_generic_fatal_wrapper(&self) -> bool {
         match self {
@@ -322,7 +342,22 @@ impl Display for ApiError {
                     if let Some(request_id) = request_id {
                         write!(f, " [trace {request_id}]")?;
                     }
-                    write!(f, ": {message}")
+                    write!(f, ": {message}")?;
+                    // Why: a well-formed error shows `type: message` and
+                    // leaves the body out, but llama.cpp's overflow message
+                    // gives the window only in prose, and embedders see
+                    // just this text (cherryd's `context_overflow_window`
+                    // reads `n_ctx` from it to retune its compaction
+                    // threshold). Keep the `name: value` form that parser
+                    // expects; `llamacpp_overflow_display_keeps_n_ctx`.
+                    if let Some(counts) = context_overflow_counts_in_body(body) {
+                        write!(f, " [")?;
+                        if let Some(n_prompt_tokens) = counts.n_prompt_tokens {
+                            write!(f, "n_prompt_tokens: {n_prompt_tokens}, ")?;
+                        }
+                        write!(f, "n_ctx: {}]", counts.n_ctx)?;
+                    }
+                    Ok(())
                 } else {
                     write!(f, "api returned {status}")?;
                     if let Some(request_id) = request_id {
@@ -386,6 +421,21 @@ impl From<VarError> for ApiError {
     }
 }
 
+/// `n_ctx` / `n_prompt_tokens` from an error body shaped
+/// `{"error":{..., "n_prompt_tokens":P, "n_ctx":C}}` (or the inner object
+/// alone, as a stream's error frame may carry it).
+fn context_overflow_counts_in_body(body: &str) -> Option<ContextOverflowCounts> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let error = value.get("error").unwrap_or(&value);
+    let n_ctx = error.get("n_ctx")?.as_u64().filter(|n_ctx| *n_ctx > 0)?;
+    Some(ContextOverflowCounts {
+        n_ctx,
+        n_prompt_tokens: error
+            .get("n_prompt_tokens")
+            .and_then(serde_json::Value::as_u64),
+    })
+}
+
 fn looks_like_generic_fatal_wrapper(text: &str) -> bool {
     let lowered = text.to_ascii_lowercase();
     GENERIC_FATAL_WRAPPER_MARKERS
@@ -422,7 +472,68 @@ fn truncate_body_snippet(body: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{truncate_body_snippet, ApiError};
+    use super::{truncate_body_snippet, ApiError, ContextOverflowCounts};
+
+    /// llama.cpp v1.1.0 (commit 1715275), `tools/server`: the body
+    /// `server_task_result_error::to_json` builds for a prompt over the
+    /// slot's window.
+    const LLAMACPP_OVERFLOW_BODY: &str = "{\"error\":{\"code\":400,\"message\":\"request (131072 tokens) exceeds the available context size (98304 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":131072,\"n_ctx\":98304}}";
+
+    fn llamacpp_overflow() -> ApiError {
+        ApiError::Api {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            error_type: Some("exceed_context_size_error".to_string()),
+            message: Some(
+                "request (131072 tokens) exceeds the available context size (98304 tokens), try increasing it"
+                    .to_string(),
+            ),
+            request_id: None,
+            body: LLAMACPP_OVERFLOW_BODY.to_string(),
+            retryable: false,
+            suggested_action: None,
+        }
+    }
+
+    #[test]
+    fn llamacpp_overflow_display_keeps_n_ctx() {
+        let error = llamacpp_overflow();
+        assert_eq!(
+            error.to_string(),
+            "api returned 400 Bad Request (exceed_context_size_error): request (131072 tokens) \
+             exceeds the available context size (98304 tokens), try increasing it \
+             [n_prompt_tokens: 131072, n_ctx: 98304]"
+        );
+        let counts = Some(ContextOverflowCounts {
+            n_ctx: 98_304,
+            n_prompt_tokens: Some(131_072),
+        });
+        assert_eq!(error.context_overflow_counts(), counts);
+        let wrapped = ApiError::RetriesExhausted {
+            attempts: 1,
+            last_error: Box::new(error),
+        };
+        assert_eq!(wrapped.context_overflow_counts(), counts);
+    }
+
+    #[test]
+    fn errors_without_overflow_counts_display_as_before() {
+        let error = ApiError::Api {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            error_type: Some("invalid_request_error".to_string()),
+            message: Some("bad".to_string()),
+            request_id: None,
+            body:
+                "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad\",\"n_ctx\":0}}"
+                    .to_string(),
+            retryable: false,
+            suggested_action: None,
+        };
+        assert_eq!(
+            error.to_string(),
+            "api returned 400 Bad Request (invalid_request_error): bad"
+        );
+        assert_eq!(error.context_overflow_counts(), None);
+    }
 
     #[test]
     fn json_deserialize_error_includes_provider_model_and_truncated_body_snippet() {
