@@ -392,7 +392,11 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "timeout": { "type": "integer", "minimum": 1 },
+                    "timeout": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Milliseconds, e.g. 600000 for 10 minutes. A value under 1000 is read as seconds."
+                    },
                     "description": { "type": "string" },
                     "run_in_background": { "type": "boolean" },
                     "dangerouslyDisableSandbox": { "type": "boolean" },
@@ -408,7 +412,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_file",
-            description: "Read a text file from the workspace.",
+            description: "Read a text file from the workspace. The result is a header line with the path and line range, then the file's text exactly as it is. offset is how many lines to skip, limit how many to return.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -437,7 +441,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit_file",
-            description: "Replace text in a workspace file.",
+            description: "Replace text in a workspace file. old_string must match the file exactly; without replace_all only its first occurrence is replaced. The result is one line naming the lines changed.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -718,7 +722,11 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "timeout": { "type": "integer", "minimum": 1 },
+                    "timeout": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Milliseconds, e.g. 600000 for 10 minutes. A value under 1000 is read as seconds."
+                    },
                     "description": { "type": "string" },
                     "run_in_background": { "type": "boolean" }
                 },
@@ -2065,29 +2073,156 @@ fn branch_divergence_output(
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_read_file(input: ReadFileInput) -> Result<String, String> {
-    to_pretty_json(read_file(&input.path, input.offset, input.limit).map_err(io_to_string)?)
+    Ok(render_read_file(
+        &read_file(&input.path, input.offset, input.limit).map_err(io_to_string)?,
+    ))
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_write_file(input: WriteFileInput) -> Result<String, String> {
-    to_slim_json(
-        write_file(&input.path, &input.content).map_err(io_to_string)?,
-        &["originalFile", "content"],
-    )
+    Ok(render_write_file(
+        &write_file(&input.path, &input.content).map_err(io_to_string)?,
+    ))
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_edit_file(input: EditFileInput) -> Result<String, String> {
-    to_slim_json(
-        edit_file(
-            &input.path,
-            &input.old_string,
-            &input.new_string,
-            input.replace_all.unwrap_or(false),
-        )
-        .map_err(io_to_string)?,
-        &["originalFile"],
+    let replace_all = input.replace_all.unwrap_or(false);
+    let output = edit_file(
+        &input.path,
+        &input.old_string,
+        &input.new_string,
+        replace_all,
     )
+    .map_err(io_to_string)?;
+    let blocks = if replace_all {
+        output
+            .original_file
+            .matches(input.old_string.as_str())
+            .count()
+    } else {
+        1
+    };
+    Ok(render_edit_file(&output, blocks))
+}
+
+/// `read_file`'s result: a header line naming the path and line range, then
+/// the file's text exactly as it is. A cut read ends with a line naming the
+/// offset to continue from.
+///
+/// Why: plain text, not the `ReadFileOutput` JSON. Inside a JSON string
+/// every newline reached the model as `\n` and every quote as `\"`, so
+/// the model had to un-escape code before quoting it back as `edit_file`'s
+/// `old_string` (F42-158).
+///
+/// Why no line numbers: they cost more than the escaping saved. Measured
+/// with the Qwen3.8-27B tokenizer on DeepThought's `config.rs` (1,176
+/// lines, 2026-12-02): JSON 16,951 tokens, plain text 15,277 (-10%),
+/// unpadded `N\t` numbers 19,065 (+12%), `cat -n` padding 21,417 (+26%).
+/// Qwen tokenizes each digit on its own. The numbers also add ~15% bytes,
+/// pushing 55-64 KB files over cherryd's 64 KB per-result cap. Edits match
+/// on text, not line numbers, and the header's range is enough to aim an
+/// `offset`/`limit` re-read. Re-measure before adding numbers back. Tested
+/// by `tests::file_tools_cover_read_write_and_edit_behaviors`.
+fn render_read_file(output: &runtime::ReadFileOutput) -> String {
+    let file = &output.file;
+    let path = &file.file_path;
+    if file.num_lines == 0 {
+        return if file.total_lines == 0 {
+            format!("{path}: empty file")
+        } else {
+            format!(
+                "{path}: no lines from offset {} ({} lines in file)",
+                file.start_line - 1,
+                file.total_lines
+            )
+        };
+    }
+    let last = file.start_line + file.num_lines - 1;
+    let mut text = if file.start_line == 1 && last == file.total_lines {
+        format!("{path} ({} lines)\n", file.total_lines)
+    } else {
+        format!(
+            "{path}: lines {}-{last} of {}\n",
+            file.start_line, file.total_lines
+        )
+    };
+    text.push_str(&file.content);
+    text.push('\n');
+    if last < file.total_lines {
+        text.push_str(&format!(
+            "[lines {}-{} not shown: read_file with offset={last} for more]\n",
+            last + 1,
+            file.total_lines
+        ));
+    }
+    text
+}
+
+/// Lines added and removed in a patch, and the 1-based range of changed
+/// lines in the new file (`None` when the change only removed lines).
+fn patch_summary(hunks: &[runtime::StructuredPatchHunk]) -> (usize, usize, Option<(usize, usize)>) {
+    let (mut added, mut removed, mut range) = (0, 0, None);
+    for hunk in hunks {
+        let lead = hunk.lines.iter().take_while(|l| l.starts_with(' ')).count();
+        let hunk_added = hunk.lines.iter().filter(|l| l.starts_with('+')).count();
+        added += hunk_added;
+        removed += hunk.lines.iter().filter(|l| l.starts_with('-')).count();
+        if hunk_added > 0 {
+            let first = hunk.new_start + lead;
+            let last = first + hunk_added - 1;
+            range = Some(match range {
+                None => (first, last),
+                Some((a, b)) => (std::cmp::min(a, first), std::cmp::max(b, last)),
+            });
+        }
+    }
+    (added, removed, range)
+}
+
+/// `edit_file`'s result: one line with the path, the blocks replaced, the
+/// lines touched and the `(+added -removed)` counts.
+///
+/// Why: not the `EditFileOutput` JSON. That echoed `oldString`,
+/// `newString` and the patch back to a model that had just written them,
+/// and the echo stayed in context for the rest of the session: 31,486
+/// characters over 13 edits on the F42-58 `f42-88` run, against pi's
+/// 1,295 (F42-156). cherry-web reads the `(+N -M)` counts from this line
+/// (`summarizeToolResult` in `cherry-web/app.js`), so keep that shape.
+/// Tested by `tests::file_tools_cover_read_write_and_edit_behaviors`.
+fn render_edit_file(output: &runtime::EditFileOutput, blocks: usize) -> String {
+    let (added, removed, range) = patch_summary(&output.structured_patch);
+    let noun = if blocks == 1 { "block" } else { "blocks" };
+    let at = match range {
+        Some((a, b)) if a == b => format!(" at line {a}"),
+        Some((a, b)) => format!(" at lines {a}-{b}"),
+        None => String::new(),
+    };
+    format!(
+        "Edited {}: replaced {blocks} {noun}{at} (+{added} -{removed})",
+        output.file_path
+    )
+}
+
+/// `write_file`'s result: one line with the path, the size written and,
+/// for an overwrite, the `(+added -removed)` counts. Why: same as
+/// `render_edit_file`; for a new file the patch was the whole content
+/// again. cherry-web reads the `(N bytes)` part.
+fn render_write_file(output: &runtime::WriteFileOutput) -> String {
+    let lines = output.content.lines().count();
+    let bytes = output.content.len();
+    if output.kind == "create" {
+        format!(
+            "Created {}: {lines} lines ({bytes} bytes)",
+            output.file_path
+        )
+    } else {
+        let (added, removed, _) = patch_summary(&output.structured_patch);
+        format!(
+            "Updated {}: {lines} lines ({bytes} bytes) (+{added} -{removed})",
+            output.file_path
+        )
+    }
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -2236,20 +2371,6 @@ fn run_powershell(input: PowerShellInput) -> Result<String, String> {
 
 fn to_pretty_json<T: serde::Serialize>(value: T) -> Result<String, String> {
     serde_json::to_string_pretty(&value).map_err(|error| error.to_string())
-}
-
-/// Like `to_pretty_json`, minus whole-file echoes. The tool result goes back
-/// into the model's context, and `originalFile` (or a write's `content`)
-/// repeats the entire file: on a 200 KB notes file every edit cost ~16K
-/// tokens. `structuredPatch` still says what changed.
-fn to_slim_json<T: serde::Serialize>(value: T, drop: &[&str]) -> Result<String, String> {
-    let mut value = serde_json::to_value(value).map_err(|error| error.to_string())?;
-    if let Some(object) = value.as_object_mut() {
-        for key in drop {
-            object.remove(*key);
-        }
-    }
-    to_pretty_json(value)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -5977,7 +6098,7 @@ fn execute_powershell(input: PowerShellInput) -> std::io::Result<runtime::BashCo
     execute_shell_command(
         shell,
         &input.command,
-        input.timeout,
+        input.timeout.map(runtime::shell_timeout_ms),
         input.run_in_background,
     )
 }
@@ -8831,7 +8952,7 @@ mod tests {
             .expect("stderr")
             .contains("oops"));
 
-        let timeout = execute_tool("bash", &json!({ "command": "sleep 1", "timeout": 10 }))
+        let timeout = execute_tool("bash", &json!({ "command": "sleep 3", "timeout": 1000 }))
             .expect("bash timeout should return output");
         let timeout_output: serde_json::Value = serde_json::from_str(&timeout).expect("json");
         assert_eq!(timeout_output["interrupted"], true);
@@ -8950,9 +9071,11 @@ mod tests {
             &json!({ "path": "nested/demo.txt", "content": "alpha\nbeta\nalpha\n" }),
         )
         .expect("write create should succeed");
-        let write_create_output: serde_json::Value =
-            serde_json::from_str(&write_create).expect("json");
-        assert_eq!(write_create_output["type"], "create");
+        assert!(
+            write_create.starts_with("Created ")
+                && write_create.ends_with("nested/demo.txt: 3 lines (17 bytes)"),
+            "{write_create}"
+        );
         assert!(root.join("nested/demo.txt").exists());
 
         let write_update = execute_tool(
@@ -8960,38 +9083,43 @@ mod tests {
             &json!({ "path": "nested/demo.txt", "content": "alpha\nbeta\ngamma\n" }),
         )
         .expect("write update should succeed");
-        let write_update_output: serde_json::Value =
-            serde_json::from_str(&write_update).expect("json");
-        assert_eq!(write_update_output["type"], "update");
-        // No whole-file echoes in the model-facing result; the patch stays.
-        assert!(write_update_output.get("originalFile").is_none());
-        assert!(write_update_output.get("content").is_none());
-        assert!(write_update_output["structuredPatch"].is_array());
+        // One line, no echo of the old or new content (F42-156).
+        assert!(write_update.starts_with("Updated "), "{write_update}");
+        assert!(
+            write_update.ends_with(": 3 lines (17 bytes) (+1 -1)"),
+            "{write_update}"
+        );
 
         let read_full = execute_tool("read_file", &json!({ "path": "nested/demo.txt" }))
             .expect("read full should succeed");
-        let read_full_output: serde_json::Value = serde_json::from_str(&read_full).expect("json");
-        assert_eq!(read_full_output["file"]["content"], "alpha\nbeta\ngamma");
-        assert_eq!(read_full_output["file"]["startLine"], 1);
+        let (header, body) = read_full.split_once('\n').expect("header line");
+        assert!(header.ends_with("nested/demo.txt (3 lines)"), "{header}");
+        assert_eq!(body, "alpha\nbeta\ngamma\n");
 
         let read_slice = execute_tool(
             "read_file",
             &json!({ "path": "nested/demo.txt", "offset": 1, "limit": 1 }),
         )
         .expect("read slice should succeed");
-        let read_slice_output: serde_json::Value = serde_json::from_str(&read_slice).expect("json");
-        assert_eq!(read_slice_output["file"]["content"], "beta");
-        assert_eq!(read_slice_output["file"]["startLine"], 2);
+        let (header, body) = read_slice.split_once('\n').expect("header line");
+        assert!(
+            header.ends_with("nested/demo.txt: lines 2-2 of 3"),
+            "{header}"
+        );
+        assert_eq!(
+            body,
+            "beta\n[lines 3-3 not shown: read_file with offset=2 for more]\n"
+        );
 
         let read_past_end = execute_tool(
             "read_file",
             &json!({ "path": "nested/demo.txt", "offset": 50 }),
         )
         .expect("read past EOF should succeed");
-        let read_past_end_output: serde_json::Value =
-            serde_json::from_str(&read_past_end).expect("json");
-        assert_eq!(read_past_end_output["file"]["content"], "");
-        assert_eq!(read_past_end_output["file"]["startLine"], 4);
+        assert!(
+            read_past_end.ends_with(": no lines from offset 3 (3 lines in file)"),
+            "{read_past_end}"
+        );
 
         let read_error = execute_tool("read_file", &json!({ "path": "missing.txt" }))
             .expect_err("missing file should fail");
@@ -9002,10 +9130,11 @@ mod tests {
             &json!({ "path": "nested/demo.txt", "old_string": "alpha", "new_string": "omega" }),
         )
         .expect("single edit should succeed");
-        let edit_once_output: serde_json::Value = serde_json::from_str(&edit_once).expect("json");
-        assert_eq!(edit_once_output["replaceAll"], false);
-        assert!(edit_once_output.get("originalFile").is_none());
-        assert!(!edit_once_output["structuredPatch"].as_array().expect("patch").is_empty());
+        assert!(edit_once.starts_with("Edited "), "{edit_once}");
+        assert!(
+            edit_once.ends_with("nested/demo.txt: replaced 1 block at line 1 (+1 -1)"),
+            "{edit_once}"
+        );
         assert_eq!(
             fs::read_to_string(root.join("nested/demo.txt")).expect("read file"),
             "omega\nbeta\ngamma\n"
@@ -9026,11 +9155,27 @@ mod tests {
             }),
         )
         .expect("replace all should succeed");
-        let edit_all_output: serde_json::Value = serde_json::from_str(&edit_all).expect("json");
-        assert_eq!(edit_all_output["replaceAll"], true);
+        assert!(
+            edit_all.ends_with(": replaced 2 blocks at lines 1-3 (+3 -3)"),
+            "{edit_all}"
+        );
         assert_eq!(
             fs::read_to_string(root.join("nested/demo.txt")).expect("read file"),
             "omega\nbeta\nomega\n"
+        );
+
+        // Pin the size: a successful edit result is one short line however
+        // big the edit was, so the echo can't come back (F42-156).
+        let big_old = "x".repeat(5_000);
+        fs::write(root.join("nested/big.txt"), format!("{big_old}\n")).expect("big file");
+        let edit_big = execute_tool(
+            "edit_file",
+            &json!({ "path": "nested/big.txt", "old_string": big_old, "new_string": "y".repeat(5_000) }),
+        )
+        .expect("big edit should succeed");
+        assert!(
+            !edit_big.contains('\n') && edit_big.len() < 300,
+            "{edit_big}"
         );
 
         let edit_same = execute_tool(

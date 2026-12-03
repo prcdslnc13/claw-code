@@ -8374,9 +8374,12 @@ fn format_tool_result(name: &str, output: &str, is_error: bool) -> String {
         serde_json::from_str(output).unwrap_or(serde_json::Value::String(output.to_string()));
     match name {
         "bash" | "Bash" => format_bash_result(icon, &parsed),
-        "read_file" | "Read" => format_read_result(icon, &parsed),
-        "write_file" | "Write" => format_write_result(icon, &parsed),
-        "edit_file" | "Edit" => format_edit_result(icon, &parsed),
+        // Why: claw's own file tools return plain text (F42-156, F42-158),
+        // which renders as a generic result; the JSON formatters still read
+        // results from older sessions.
+        "read_file" | "Read" if parsed.is_object() => format_read_result(icon, &parsed),
+        "write_file" | "Write" if parsed.is_object() => format_write_result(icon, &parsed),
+        "edit_file" | "Edit" if parsed.is_object() => format_edit_result(icon, &parsed),
         "glob_search" | "Glob" => format_glob_result(icon, &parsed),
         "grep_search" | "Grep" => format_grep_result(icon, &parsed),
         _ => format_generic_tool_result(icon, name, &parsed),

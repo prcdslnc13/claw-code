@@ -233,7 +233,31 @@ fn current_cancel() -> Option<Arc<AtomicBool>> {
 }
 
 /// Executes a shell command with the requested sandbox settings.
-pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
+/// A shell `timeout` below this is read as seconds, not milliseconds.
+pub const TIMEOUT_SECONDS_BELOW: u64 = 1_000;
+
+/// A shell tool's `timeout` in milliseconds.
+///
+/// Why: the schema's unit is milliseconds, but local models send seconds:
+/// Qwen3.8-27B sent `timeout: 900` for `cargo test`, meaning 15 minutes,
+/// and the command was killed after 900 ms (F42-157, 2026-12-02). Values
+/// under a second are read as seconds rather than rejected. A rejection
+/// costs a turn to recover from, and a command that only gets 900 ms is
+/// almost never what anyone meant. A deliberate sub-second value just runs
+/// longer, and Stop still kills it. Hosts that cap the timeout (cherryd's
+/// `normalize_bash_timeout`) call this before capping. Tested by
+/// `tests::small_timeouts_are_read_as_seconds`.
+#[must_use]
+pub fn timeout_ms(timeout: u64) -> u64 {
+    if timeout < TIMEOUT_SECONDS_BELOW {
+        timeout.saturating_mul(1_000)
+    } else {
+        timeout
+    }
+}
+
+pub fn execute_bash(mut input: BashCommandInput) -> io::Result<BashCommandOutput> {
+    input.timeout = input.timeout.map(timeout_ms);
     let cwd = env::current_dir()?;
     let sandbox_status = sandbox_status_for_input(&input, &cwd);
     let cancel = current_cancel();
@@ -616,6 +640,7 @@ fn prepare_command(
             prepared.env_clear().envs(vars);
         }
         prepared.envs(launcher.env);
+        prepared.envs(sandbox_toolchain_env());
         return prepared;
     }
 
@@ -627,6 +652,7 @@ fn prepare_command(
     if sandbox_status.filesystem_active {
         prepared.env("HOME", cwd.join(".sandbox-home"));
         prepared.env("TMPDIR", cwd.join(".sandbox-tmp"));
+        prepared.envs(sandbox_toolchain_env());
     }
     prepared
 }
@@ -649,6 +675,7 @@ fn prepare_tokio_command(
                 cmd.env_clear().envs(vars);
             }
             cmd.envs(launcher.env);
+            cmd.envs(sandbox_toolchain_env());
             cmd
         } else {
             let mut cmd = TokioCommand::new("sh");
@@ -659,6 +686,7 @@ fn prepare_tokio_command(
             if sandbox_status.filesystem_active {
                 cmd.env("HOME", cwd.join(".sandbox-home"));
                 cmd.env("TMPDIR", cwd.join(".sandbox-tmp"));
+                cmd.envs(sandbox_toolchain_env());
             }
             cmd
         };
@@ -666,6 +694,49 @@ fn prepare_tokio_command(
     prepared.current_dir(cwd);
     prepared.stdin(Stdio::null());
     prepared
+}
+
+/// Toolchain locators whose default is a directory under `HOME`, and that
+/// directory's name.
+///
+/// Why: the sandbox's `HOME` remap moves these defaults into
+/// `.sandbox-home`, where there is no toolchain. `rustup` then fails with
+/// "could not choose a version of cargo to run", and the model's answer
+/// was to rerun every bash call with `dangerouslyDisableSandbox` (F42-155,
+/// 2026-12-02). Pinning them to the real home puts no new path in reach:
+/// the remap is an env change, not a filesystem restriction, so an
+/// absolute `~/.cargo` path was already readable and writable. Only
+/// locators the tool reads on every run belong here; credentials and
+/// config dirs (`~/.ssh`, `~/.config`, `~/.gitconfig`) never do. Tested by
+/// `tests::sandboxed_bash_finds_the_real_toolchain_homes`.
+const TOOLCHAIN_HOMES: &[(&str, &str)] = &[
+    ("RUSTUP_HOME", ".rustup"),
+    ("CARGO_HOME", ".cargo"),
+    ("GOPATH", "go"),
+    ("PYENV_ROOT", ".pyenv"),
+];
+
+/// The locators to set for a command whose `HOME` is remapped: each one the
+/// host did not set itself, whose default directory exists under
+/// `real_home`.
+fn toolchain_homes(
+    real_home: Option<&std::path::Path>,
+    host_has: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, std::path::PathBuf)> {
+    let Some(home) = real_home else {
+        return Vec::new();
+    };
+    TOOLCHAIN_HOMES
+        .iter()
+        .filter(|(var, _)| !host_has(var))
+        .map(|(var, dir)| (*var, home.join(dir)))
+        .filter(|(_, path)| path.is_dir())
+        .collect()
+}
+
+fn sandbox_toolchain_env() -> Vec<(&'static str, std::path::PathBuf)> {
+    let real_home = env::var_os("HOME").map(std::path::PathBuf::from);
+    toolchain_homes(real_home.as_deref(), |var| env::var_os(var).is_some())
 }
 
 fn prepare_sandbox_dirs(cwd: &std::path::Path) {
@@ -766,6 +837,88 @@ mod tests {
         }
         // The sandbox's HOME remap still wins over the passed-through HOME.
         assert!(outputs[0].contains(".sandbox-home"), "{}", outputs[0]);
+    }
+
+    /// A sandboxed command still finds a toolchain installed under the real
+    /// home (F42-155: `cargo` failed because `RUSTUP_HOME` defaulted into
+    /// `.sandbox-home`). A fake home stands in for `~/.rustup`.
+    #[test]
+    fn sandboxed_bash_finds_the_real_toolchain_homes() {
+        let _guard = crate::test_env_lock();
+        let home = std::env::temp_dir().join(format!("claw-bash-home-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".rustup")).unwrap();
+        std::fs::write(home.join(".rustup/marker"), "real-rustup").unwrap();
+        let saved_home = std::env::var_os("HOME");
+        let saved_rustup = std::env::var_os("RUSTUP_HOME");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("RUSTUP_HOME");
+        std::env::remove_var(super::ENV_ALLOW_VAR);
+        let output = execute_bash(BashCommandInput {
+            command: String::from(r#"printf '%s|%s' "$HOME" "$(cat "$RUSTUP_HOME/marker")""#),
+            timeout: Some(5_000),
+            description: None,
+            run_in_background: Some(false),
+            dangerously_disable_sandbox: Some(false),
+            namespace_restrictions: Some(false),
+            isolate_network: Some(false),
+            filesystem_mode: Some(FilesystemIsolationMode::WorkspaceOnly),
+            allowed_mounts: None,
+        });
+        match saved_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        if let Some(v) = saved_rustup {
+            std::env::set_var("RUSTUP_HOME", v);
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        let output = output.expect("bash command should execute");
+        let (seen_home, marker) = output.stdout.split_once('|').expect("two fields");
+        assert!(
+            seen_home.ends_with(".sandbox-home"),
+            "HOME not remapped: {seen_home}"
+        );
+        assert_eq!(marker, "real-rustup", "stderr: {}", output.stderr);
+    }
+
+    /// `timeout: 900` meant 15 minutes, not 900 ms (F42-157). A real
+    /// millisecond value passes through unchanged.
+    #[test]
+    fn small_timeouts_are_read_as_seconds() {
+        assert_eq!(super::timeout_ms(900), 900_000);
+        assert_eq!(super::timeout_ms(1), 1_000);
+        assert_eq!(super::timeout_ms(999), 999_000);
+        assert_eq!(super::timeout_ms(1_000), 1_000);
+        assert_eq!(super::timeout_ms(600_000), 600_000);
+        // End to end: a 1-second sleep under `timeout: 2` completes, where
+        // 2 ms would have killed it.
+        let output = execute_bash(BashCommandInput {
+            command: String::from("sleep 1; printf done"),
+            timeout: Some(2),
+            description: None,
+            run_in_background: Some(false),
+            dangerously_disable_sandbox: Some(false),
+            namespace_restrictions: Some(false),
+            isolate_network: Some(false),
+            filesystem_mode: Some(FilesystemIsolationMode::WorkspaceOnly),
+            allowed_mounts: None,
+        })
+        .expect("bash command should execute");
+        assert_eq!(output.stdout, "done", "stderr: {}", output.stderr);
+        assert!(!output.interrupted);
+    }
+
+    /// A locator the host set itself is left alone, and one whose default
+    /// directory doesn't exist is not invented.
+    #[test]
+    fn toolchain_homes_keeps_host_values_and_skips_missing_dirs() {
+        let home = std::env::temp_dir().join(format!("claw-tc-homes-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".rustup")).unwrap();
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        let set = super::toolchain_homes(Some(&home), |var| var == "CARGO_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(set, vec![("RUSTUP_HOME", home.join(".rustup"))]);
+        assert!(super::toolchain_homes(None, |_| false).is_empty());
     }
 
     /// `CLAW_BASH_ENV_ALLOW` adds names and `PREFIX*` patterns per host;
@@ -989,7 +1142,7 @@ mod kill_tests {
     fn timed_out_command_leaves_no_live_descendant() {
         let pids = Pids::new("timeout");
         let start = Instant::now();
-        let output = execute_bash(input(pids.script(), Some(500), false)).unwrap();
+        let output = execute_bash(input(pids.script(), Some(1_000), false)).unwrap();
         assert!(output.interrupted);
         assert_eq!(
             output.return_code_interpretation.as_deref(),
